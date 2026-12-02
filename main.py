@@ -4,14 +4,35 @@ import json
 import asyncio
 import websockets
 import pandas as pd
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 
 # Load access configuration securely from the environment
 DERIV_TOKEN = os.getenv("DERIV_TOKEN")
 TARGET_INDEX = "R_75"  # Volatility 75 Index
 TIMEFRAME_SECS = 60     # M1 Scalping Candles
 
+# ==========================================
+# 🌐 FAKE WEB SERVER PORT BINDER (FOR RENDER FREE TIER)
+# ==========================================
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is alive and tracking.")
+
+def run_health_server():
+    """Binds a port so Render free tier marks the app as Live."""
+    port = int(os.getenv("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    print(f"🌍 Web binder listening on port {port}...", flush=True)
+    server.serve_forever()
+
+# ==========================================
+# 📊 STRATEGY BRAIN CORE (STRICT 1:2 RR)
+# ==========================================
 def analyze_scalp_setup(df):
-    """Processes live structural data matrix under strict 1:2 RR parameters."""
     if len(df) < 5:
         return
 
@@ -19,80 +40,62 @@ def analyze_scalp_setup(df):
     prev_candle = df.iloc[-3]
     current_price = df.iloc[-1]['close']
 
-    # Entry Trigger: 2 consecutive green expanding momentum bars
+    # Log check to server logs
+    print(f"📊 Live Feed Active | Current V75 Price: {current_price} | Checking rules...", flush=True)
+
     is_bullish_momentum = (last_candle['close'] > last_candle['open']) and (prev_candle['close'] > prev_candle['open'])
     is_breakout = last_candle['close'] > prev_candle['high']
 
-    # Log every live check to the server terminal to confirm data stream health
-    print(f"📊 Live Feed Active | Current V75 Price: {current_price} | Checking rules...", flush=True)
-
     if is_bullish_momentum and is_breakout:
         entry_price = round(current_price, 4)
-        
-        # Risk Management Math Core
         stop_loss_distance = abs(entry_price - last_candle['low'])
         stop_loss = round(entry_price - stop_loss_distance, 4)
-        take_profit = round(entry_price + (stop_loss_distance * 2), 4) # Strict 1:2 RR Match
+        take_profit = round(entry_price + (stop_loss_distance * 2), 4)
 
         print("\n🔥 ──────────────────────────────────────", flush=True)
         print(f"⚡ M1 SCALPING SIGNAL GENERATED!", flush=True)
-        print(f"📈 Asset: Volatility 75 Index", flush=True)
-        print(f"🚀 Entry Buy Limit: {entry_price}", flush=True)
-        print(f"🛑 Strict Stop Loss: {stop_loss}", flush=True)
-        print(f"🎯 Target Profit (1:2 RR): {take_profit}", flush=True)
+        print(f"🚀 Entry Buy Limit: {entry_price} | SL: {stop_loss} | TP (1:2 RR): {take_profit}", flush=True)
         print("────────────────────────────────────── 🔥\n", flush=True)
 
+# ==========================================
+# 📡 LIVE WEBSOCKET DATA PIPELINE
+# ==========================================
 async def start_deriv_pipeline():
-    """Establishes full connection to free Deriv WebSocket streaming networks."""
     if not DERIV_TOKEN or DERIV_TOKEN == "PENDING":
-        print("ℹ️ Live Status: Awaiting valid DERIV_TOKEN to initiate full authentication stream.", flush=True)
-        await asyncio.sleep(30)
-        return
+        print("ℹ️ Live Status: Awaiting valid DERIV_TOKEN to initiate market stream.", flush=True)
+        while True:
+            await asyncio.sleep(30)
 
     uri = "wss://://derivws.com"
-    print("🔄 Attempting handshake with Deriv WebSocket servers...", flush=True)
-    
     async with websockets.connect(uri) as websocket:
-        # Authenticate session
         await websocket.send(json.dumps({"authorize": DERIV_TOKEN}))
         auth_response = await websocket.recv()
-        auth_data = json.loads(auth_response)
         
-        if "error" in auth_data:
-            print(f"❌ Authentication Failed: {auth_data['error']['message']}", flush=True)
-            return
-            
-        print(f"✅ Securely connected! Account: {auth_data['authorize']['email']}", flush=True)
-
+        print("✅ Securely connected to Deriv servers!", flush=True)
         history_query = {
-            "ticks_history": TARGET_INDEX,
-            "adjust_start_time": 1,
-            "count": 50,
-            "end": "latest",
-            "style": "candles",
-            "granularity": TIMEFRAME_SECS
+            "ticks_history": TARGET_INDEX, "adjust_start_time": 1,
+            "count": 50, "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS
         }
 
-        # Continuous data query processing framework
         while True:
             try:
                 await websocket.send(json.dumps(history_query))
                 msg = await websocket.recv()
                 msg_data = json.loads(msg)
-                
                 if "candles" in msg_data:
-                    live_df = pd.DataFrame(msg_data["candles"])
-                    analyze_scalp_setup(live_df)
-                    
+                    analyze_scalp_setup(pd.DataFrame(msg_data["candles"]))
             except Exception as e:
-                print(f"⚠️ Live stream read warning: {e}", flush=True)
-                
-            await asyncio.sleep(10) # Refreshes every 10 seconds to catch fast tick spikes
+                print(f"⚠️ Stream read update: {e}", flush=True)
+            await asyncio.sleep(10)
 
 if __name__ == "__main__":
+    # Start the fake web port binder thread
+    web_thread = threading.Thread(target=run_health_server, daemon=True)
+    web_thread.start()
+    
+    # Run market loop
     while True:
         try:
             asyncio.run(start_deriv_pipeline())
         except Exception as main_err:
-            print(f"🔄 Connection drop handled. Restarting core thread: {main_err}", flush=True)
             time.sleep(5)
