@@ -12,7 +12,7 @@ import threading
 DERIV_TOKEN = os.getenv("DERIV_TOKEN")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 TARGET_INDEX = "R_75"  
-TIMEFRAME_SECS = 300     # 🔄 CHANGED TO 300 SECONDS FOR THE 5-MINUTE (5M) TIMEFRAME
+TIMEFRAME_SECS = 300     # 5-MINUTE (5M) TIMEFRAME
 
 # ==========================================
 # 📊 EMBEDDED STRATEGY PERFORMANCE LEDGERS
@@ -108,7 +108,6 @@ def fire_discord_alert(strategy_name, entry, sl, tp, stats, confluence_text):
 # ⚙️ LIGHTWEIGHT TECHNICAL INDICATORS
 # ==========================================
 def calculate_indicators(df):
-    """Calculates all necessary parameters for the photo strategy confluences"""
     # Moving Averages
     df['ema_9'] = df['close'].ewm(span=9, adjust=False).mean()
     df['ema_21'] = df['close'].ewm(span=21, adjust=False).mean()
@@ -142,14 +141,11 @@ def run_strategy_matrix(df, is_historical=False):
     if len(df) < 30:
         return
 
-    # Reference points
     c_idx = -1
     l_idx = -2
-    p_idx = -3
     
     current_price = float(df.iloc[c_idx]['close'])
     last_candle = df.iloc[l_idx]
-    prev_candle = df.iloc[p_idx]
 
     # Update active tracking ledgers
     for name in strategy_ledgers.keys():
@@ -158,41 +154,32 @@ def run_strategy_matrix(df, is_historical=False):
     if not is_historical:
         print(f"📊 Screening 5M Charts | Quote: {current_price}", flush=True)
 
-    # ------------------------------------------------------------------
-    # STRATEGY 1: Volatility 10 Architecture (Mean-Reversion / Range Fading)
-    # Confluences: Price pierces lower BB + RSI oversold (< 35) + Price above 50 EMA baseline
-    # ------------------------------------------------------------------
+    last_body = abs(last_candle['close'] - last_candle['open'])
+    prev_candle = df.iloc[-3]
+    prev_body = abs(prev_candle['close'] - prev_candle['open'])
+
+    # Strategy 1: Mean-Reversion Fading
     is_strat_1 = (last_candle['close'] <= last_candle['bb_lower']) and \
                  (last_candle['rsi'] < 35) and \
                  (current_price > last_candle['ema_50'])
                  
-    # ------------------------------------------------------------------
-    # STRATEGY 2: Volatility 25 Architecture (Trend-Following Pullbacks)
-    # Confluences: EMA Ribbon bullish (9 > 21) + MACD Line > Signal + Price pulls back to touch EMA Ribbon
-    # ------------------------------------------------------------------
+    # Strategy 2: Trend-Following Pullbacks
     is_strat_2 = (last_candle['ema_9'] > last_candle['ema_21']) and \
                  (last_candle['macd_line'] > last_candle['macd_signal']) and \
                  (last_candle['low'] <= last_candle['ema_9']) and \
                  (last_candle['close'] > last_candle['ema_9'])
 
-    # ------------------------------------------------------------------
-    # STRATEGY 3: Volatility 50 Architecture (SMC Order Blocks & FVG Retests)
-    # Confluences: Imbalance detected (Low of candle 1 > High of candle 3) + price tests into that FVG gap
-    # ------------------------------------------------------------------
+    # Strategy 3: SMC FVG Retests
     c_1 = df.iloc[-4]
     c_3 = df.iloc[-2]
-    has_fvg = c_3['low'] > c_1['high'] # Bullish FVG gap zone
+    has_fvg = c_3['low'] > c_1['high']
     is_strat_3 = has_fvg and (current_price <= c_3['low']) and (current_price >= c_1['high'])
 
-    # ------------------------------------------------------------------
-    # STRATEGY 4: Volatility 100 Architecture (Momentum Breakouts & Sweeps)
-    # Confluences: Price sweeps the lowest low of the last 12 bars and closes back green with increasing volume
-    # ------------------------------------------------------------------
+    # Strategy 4: Momentum Breakouts & Sweeps
     local_range = df.iloc[-14:-2]
     range_low = local_range['low'].min()
     is_strat_4 = (last_candle['low'] < range_low) and (last_candle['close'] > last_candle['open'])
 
-    # Target Mapping Assignment
     triggered = False
     strategy_name = ""
     confluence_text = ""
@@ -217,9 +204,38 @@ def run_strategy_matrix(df, is_historical=False):
     if triggered:
         entry_price = round(current_price, 4)
         
-        # Structural Swing Level Protection Calculation
         recent_window = df.iloc[-11:-1]
         swing_low = float(recent_window['low'].min())
         stop_loss = round(swing_low * 0.999, 4)
         
         if stop_loss >= entry_price:
+            stop_loss = round(entry_price - (entry_price * 0.005), 4)
+
+        stop_loss_distance = entry_price - stop_loss
+        take_profit = round(entry_price + (stop_loss_distance * 2), 4)
+
+        metrics = update_backtest_ledger(strategy_name, entry_price, trigger_buy=True, sl=stop_loss, tp=take_profit)
+
+        if not is_historical:
+            print(f"🔥 MATCHED: {strategy_name} | Entry: {entry_price}", flush=True)
+            fire_discord_alert(strategy_name, entry_price, stop_loss, take_profit, metrics, confluence_text)
+
+# ==========================================
+# 📡 LIVE WEBSOCKET DATA PIPELINE
+# ==========================================
+URIS = [
+    "wss://://derivws.com",
+    "wss://://derivws.com",
+]
+last_epoch = None
+
+async def start_deriv_pipeline():
+    global last_epoch
+    
+    historical_query = {"ticks_history": TARGET_INDEX, "adjust_start_time": 1, "count": 2000,
+                        "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS}
+                        
+    live_stream_query = {"ticks_history": TARGET_INDEX, "adjust_start_time": 1, "count": 50,
+                         "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS}
+                         
+    for uri in URIS:
