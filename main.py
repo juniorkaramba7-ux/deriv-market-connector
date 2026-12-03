@@ -102,42 +102,40 @@ def run_strategy_matrix(df):
 # ==========================================
 # 📡 LIVE WEBSOCKET DATA PIPELINE
 # ==========================================
+URIS = [
+    "wss://api.derivws.com/trading/v1/options/ws/public",
+    "wss://ws.derivws.com/websockets/v3?app_id=35854",
+]
+last_epoch = None
+
 async def start_deriv_pipeline():
-    """Establishes full direct connection to Deriv WebSocket streaming networks."""
-    uri = "wss://ws.derivws.com/websockets/v3?app_id=35854"
-
-    print("🔄 Attempting handshake with Deriv WebSocket servers...", flush=True)
-    
-    async with websockets.connect(uri) as websocket:
-        # Authenticate session
-        await websocket.send(json.dumps({"authorize": DERIV_TOKEN}))
-        auth_response = await websocket.recv()
-        auth_data = json.loads(auth_response)
-        
-        if "error" in auth_data:
-            print(f"❌ Authentication Failed: {auth_data['error']['message']}", flush=True)
-            return
-            
-        print(f"✅ Securely connected! Account: {auth_data['authorize']['email']}", flush=True)
-
-        query = {"ticks_history": TARGET_INDEX, "adjust_start_time": 1, "count": 50, "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS}
-
-        while True:
-            try:
-                await websocket.send(json.dumps(query))
-                msg = await websocket.recv()
-                msg_data = json.loads(msg)
-                if "candles" in msg_data:
-                    run_strategy_matrix(pd.DataFrame(msg_data["candles"]))
-            except Exception as e:
-                pass
-            await asyncio.sleep(10)
+    global last_epoch
+    query = {"ticks_history": TARGET_INDEX, "adjust_start_time": 1, "count": 50,
+             "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS}
+    for uri in URIS:
+        print(f"🔄 Connecting to {uri}", flush=True)
+        try:
+            async with websockets.connect(uri, open_timeout=20, ping_interval=20) as ws:
+                print("✅ Connected", flush=True)
+                while True:
+                    await ws.send(json.dumps(query))
+                    data = json.loads(await asyncio.wait_for(ws.recv(), 15))
+                    if "error" in data:
+                        print(f"❌ API error: {data['error']}", flush=True)
+                    elif "candles" in data:
+                        df = pd.DataFrame(data["candles"])
+                        if len(df) >= 5 and df.iloc[-2]["epoch"] != last_epoch:
+                            last_epoch = df.iloc[-2]["epoch"]
+                            run_strategy_matrix(df)
+                    await asyncio.sleep(10)
+        except Exception as e:
+            print(f"❌ {uri} -> {type(e).__name__}: {e!r}", flush=True)
 
 if __name__ == "__main__":
-    web_thread = threading.Thread(target=run_health_server, daemon=True)
-    web_thread.start()
+    threading.Thread(target=run_health_server, daemon=True).start()
     while True:
         try:
             asyncio.run(start_deriv_pipeline())
-        except Exception as main_err:
-            time.sleep(5)
+        except Exception as e:
+            print(f"❌ Main loop: {type(e).__name__}: {e!r}", flush=True)
+        time.sleep(5)
