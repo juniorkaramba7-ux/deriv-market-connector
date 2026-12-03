@@ -108,25 +108,21 @@ def fire_discord_alert(strategy_name, entry, sl, tp, stats, confluence_text):
 # ⚙️ LIGHTWEIGHT TECHNICAL INDICATORS
 # ==========================================
 def calculate_indicators(df):
-    # Moving Averages
     df['ema_9'] = df['close'].ewm(span=9, adjust=False).mean()
     df['ema_21'] = df['close'].ewm(span=21, adjust=False).mean()
     df['ema_50'] = df['close'].ewm(span=50, adjust=False).mean()
     
-    # Bollinger Bands (20, 2)
     df['bb_mid'] = df['close'].rolling(window=20).mean()
     df['bb_std'] = df['close'].rolling(window=20).std()
     df['bb_upper'] = df['bb_mid'] + (df['bb_std'] * 2)
     df['bb_lower'] = df['bb_mid'] - (df['bb_std'] * 2)
     
-    # RSI (14)
     delta = df['close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
     rs = gain / loss
     df['rsi'] = 100 - (100 / (1 + rs))
     
-    # MACD (12, 26, 9)
     df['ema_12'] = df['close'].ewm(span=12, adjust=False).mean()
     df['ema_26'] = df['close'].ewm(span=26, adjust=False).mean()
     df['macd_line'] = df['ema_12'] - df['ema_26']
@@ -147,7 +143,6 @@ def run_strategy_matrix(df, is_historical=False):
     current_price = float(df.iloc[c_idx]['close'])
     last_candle = df.iloc[l_idx]
 
-    # Update active tracking ledgers
     for name in strategy_ledgers.keys():
         update_backtest_ledger(name, current_price, trigger_buy=False)
 
@@ -203,7 +198,6 @@ def run_strategy_matrix(df, is_historical=False):
 
     if triggered:
         entry_price = round(current_price, 4)
-        
         recent_window = df.iloc[-11:-1]
         swing_low = float(recent_window['low'].min())
         stop_loss = round(swing_low * 0.999, 4)
@@ -232,10 +226,24 @@ last_epoch = None
 async def start_deriv_pipeline():
     global last_epoch
     
-    historical_query = {"ticks_history": TARGET_INDEX, "adjust_start_time": 1, "count": 2000,
-                        "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS}
+    historical_query = {
+        "ticks_history": TARGET_INDEX, 
+        "adjust_start_time": 1, 
+        "count": 2000,
+        "end": "latest", 
+        "style": "candles", 
+        "granularity": TIMEFRAME_SECS
+    }
                         
-    live_stream_query = {"ticks_history": TARGET_INDEX, "adjust_start_time": 1, "count": 50,
-                         "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS}
+    live_stream_query = {
+        "ticks_history": TARGET_INDEX, 
+        "adjust_start_time": 1, 
+        "count": 50,
+        "end": "latest", 
+        "style": "candles", 
+        "granularity": TIMEFRAME_SECS
+    }
                          
     for uri in URIS:
+        print(f"🔄 Connecting to {uri}", flush=True)
+        try:
