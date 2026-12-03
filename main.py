@@ -445,12 +445,12 @@ def send_live_signal(
 ):
 
     message = (
-        f"**JOEY AI LIVE SIGNAL | {symbol} | M5**\n"
+        f" 🚨 **JOEY AI LIVE SIGNAL **🚨 | {symbol} | M5**\n"
         f"Direction: **{direction}**\n"
-        f"Strategy: **{strategy}**\n"
-        f"Entry reference: `{entry:.5f}`\n"
-        f"Stop loss: `{stop:.5f}`\n"
-        f"Take profit (1:2 RR): `{target:.5f}`\n"
+        f"💵Strategy: **{strategy}**\n"
+        f"📌Entry reference: `{entry:.5f}`\n"
+        f"🛑Stop loss: `{stop:.5f}`\n"
+        f"✅Take profit (1:2 RR): `{target:.5f}`\n"
         f"Candle close epoch: `{candle_epoch}`\n"
         f"Paper signal only — no order placed."
     )
