@@ -244,6 +244,6 @@ async def start_deriv_pipeline():
         "granularity": TIMEFRAME_SECS
     }
                          
-    for uri in URIS:
-        print(f"🔄 Connecting to {uri}", flush=True)
-        try:
+        for uri in URIS:
+            print(f"🔄 Connecting to {uri}", flush=True)
+            try:
