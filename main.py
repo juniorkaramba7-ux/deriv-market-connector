@@ -61,21 +61,32 @@ def analyze_scalp_setup(df):
 # 📡 LIVE WEBSOCKET DATA PIPELINE
 # ==========================================
 async def start_deriv_pipeline():
-    if not DERIV_TOKEN or DERIV_TOKEN == "PENDING":
-        print("ℹ️ Live Status: Awaiting valid DERIV_TOKEN to initiate market stream.", flush=True)
-        while True:
-            await asyncio.sleep(30)
-
+    """Establishes full direct connection to Deriv WebSocket streaming networks."""
+    # We remove the standby sleep checks entirely to force the system wide awake
     uri = "wss://://derivws.com"
+    print("🔄 Attempting handshake with Deriv WebSocket servers...", flush=True)
+    
     async with websockets.connect(uri) as websocket:
+        # Authenticate session
         await websocket.send(json.dumps({"authorize": DERIV_TOKEN}))
         auth_response = await websocket.recv()
+        auth_data = json.loads(auth_response)
         
-        print("✅ Securely connected to Deriv servers!", flush=True)
+        if "error" in auth_data:
+            print(f"❌ Authentication Failed: {auth_data['error']['message']}", flush=True)
+            return
+            
+        print(f"✅ Securely connected! Account: {auth_data['authorize']['email']}", flush=True)
+
         history_query = {
-            "ticks_history": TARGET_INDEX, "adjust_start_time": 1,
-            "count": 50, "end": "latest", "style": "candles", "granularity": TIMEFRAME_SECS
+            "ticks_history": TARGET_INDEX,
+            "adjust_start_time": 1,
+            "count": 50,
+            "end": "latest",
+            "style": "candles",
+            "granularity": TIMEFRAME_SECS
         }
+
 
         while True:
             try:
