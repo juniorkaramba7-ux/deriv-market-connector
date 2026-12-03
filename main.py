@@ -104,7 +104,7 @@ def run_strategy_matrix(df):
 # ==========================================
 async def start_deriv_pipeline():
     """Establishes full direct connection to Deriv WebSocket streaming networks."""
-        uri = "wss://ws.derivws.com/websockets/v3?app_id=35854"
+    uri = "wss://ws.derivws.com/websockets/v3?app_id=35854"
 
     print("🔄 Attempting handshake with Deriv WebSocket servers...", flush=True)
     
