@@ -1,4 +1,3 @@
-
 import os
 import time
 import json
@@ -19,7 +18,7 @@ DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 
 SYMBOLS = ["R_10", "R_25", "R_75", "R_100"]
 TIMEFRAME_SECS = 300
-HISTORY_COUNT = 5000
+HISTORY_COUNT = 2000
 RISK_REWARD = 2.0
 SWING_LOOKBACK = 10
 STOP_BUFFER = 0.001
@@ -27,26 +26,23 @@ POLL_SECONDS = 10
 
 PUBLIC_URI = "wss://api.derivws.com/trading/v1/options/ws/public"
 
+BASE_STRATEGIES = [
+    "Mean-Reversion Fading",
+    "Trend-Following Pullback",
+    "SMC FVG Retest",
+    "Momentum Sweep Breakout",
+]
+
 last_epoch_by_symbol = {}
 last_report_by_symbol = {}
 last_signal_keys = set()
 live_tick_prices = {}
 
-# LIVE STRATEGY ASSIGNMENTS
 LIVE_STRATEGIES = {
-    "R_100": [
-        "Trend-Following Pullback",
-        "SMC FVG Retest"
-    ],
-    "R_75": [
-        "Trend-Following Pullback"
-    ],
-    "R_25": [
-        "Momentum Sweep Breakout"
-    ],
-    "R_10": [
-        "Joey Generated Sweep Range 8"
-    ],
+    "R_100": ["Trend-Following Pullback", "SMC FVG Retest"],
+    "R_75": ["Trend-Following Pullback"],
+    "R_25": ["Momentum Sweep Breakout"],
+    "R_10": ["Joey Generated Sweep Range 8"],
 }
 
 
@@ -55,7 +51,6 @@ LIVE_STRATEGIES = {
 # ============================================================
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
-
     def do_GET(self):
         body = b"Joey AI Strategy Intelligence Engine Active."
         self.send_response(200)
@@ -70,10 +65,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 
 def run_health_server():
     port = int(os.getenv("PORT", 10000))
-    HTTPServer(
-        ("0.0.0.0", port),
-        HealthCheckHandler
-    ).serve_forever()
+    HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever()
 
 
 # ============================================================
@@ -81,7 +73,6 @@ def run_health_server():
 # ============================================================
 
 def send_discord_report(symbol, report):
-
     if not DISCORD_WEBHOOK_URL:
         return
 
@@ -89,7 +80,7 @@ def send_discord_report(symbol, report):
         import requests
 
         lines = [
-            f"**{symbol} | M5 | 5,000-candle evaluation**",
+            f"**{symbol} | M5 | historical-candle evaluation**",
             f"Original benchmark winner: **{report['benchmark_winner']}**",
             f"Selected strategy: **{report['selected_strategy']}**",
             "",
@@ -98,19 +89,18 @@ def send_discord_report(symbol, report):
 
         for row in report["rankings"][:5]:
             lines.append(
-                f"{row['name']} — "
-                f"WR {row['win_rate']:.1f}% | "
+                f"{row['name']} — WR {row['win_rate']:.1f}% | "
                 f"PF {row['profit_factor']:.2f} | "
                 f"Exp {row['expectancy_r']:.2f}R | "
-                f"Trades {row['trades']} | "
+                f"Trades {row['trades']} "
+                f"(B {row['buy_trades']}/S {row['sell_trades']}) | "
                 f"DD {row['max_drawdown_r']:.1f}R"
             )
 
         if report["promoted"]:
             lines += [
                 "",
-                f"**Generated strategy passed promotion test:** "
-                f"{report['selected_strategy']}"
+                f"**Generated strategy passed promotion test:** {report['selected_strategy']}"
             ]
         else:
             lines += [
@@ -135,44 +125,32 @@ def send_discord_report(symbol, report):
 # ============================================================
 
 def calculate_indicators(source):
-
     df = source.copy()
 
     for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce"
-        )
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
     df = df.dropna(
         subset=["open", "high", "low", "close"]
     ).reset_index(drop=True)
 
     df["ema_9"] = df["close"].ewm(
-        span=9,
-        adjust=False
+        span=9, adjust=False
     ).mean()
 
     df["ema_21"] = df["close"].ewm(
-        span=21,
-        adjust=False
+        span=21, adjust=False
     ).mean()
 
     df["ema_50"] = df["close"].ewm(
-        span=50,
-        adjust=False
+        span=50, adjust=False
     ).mean()
 
     df["bb_mid"] = df["close"].rolling(20).mean()
     df["bb_std"] = df["close"].rolling(20).std()
 
-    df["bb_upper"] = (
-        df["bb_mid"] + 2 * df["bb_std"]
-    )
-
-    df["bb_lower"] = (
-        df["bb_mid"] - 2 * df["bb_std"]
-    )
+    df["bb_upper"] = df["bb_mid"] + 2 * df["bb_std"]
+    df["bb_lower"] = df["bb_mid"] - 2 * df["bb_std"]
 
     delta = df["close"].diff()
 
@@ -180,118 +158,58 @@ def calculate_indicators(source):
     loss = (-delta.clip(upper=0)).rolling(14).mean()
 
     rs = gain / loss.replace(0, np.nan)
-
     df["rsi"] = 100 - (100 / (1 + rs))
 
     ema12 = df["close"].ewm(
-        span=12,
-        adjust=False
+        span=12, adjust=False
     ).mean()
 
     ema26 = df["close"].ewm(
-        span=26,
-        adjust=False
+        span=26, adjust=False
     ).mean()
 
     df["macd_line"] = ema12 - ema26
 
     df["macd_signal"] = df["macd_line"].ewm(
-        span=9,
-        adjust=False
+        span=9, adjust=False
     ).mean()
 
     return df
 
 
 # ============================================================
-# ORIGINAL STRATEGY CONDITIONS FOR BACKTESTING
-# ============================================================
-
-def strategy_signal(df, i, strategy):
-
-    row = df.iloc[i]
-
-    if (
-        pd.isna(row["bb_lower"])
-        or pd.isna(row["rsi"])
-    ):
-        return False
-
-    if strategy["type"] == "mean_reversion":
-
-        return bool(
-            row["close"] <= row["bb_lower"]
-            and row["rsi"] < strategy["rsi_limit"]
-            and row["close"] > row["ema_50"]
-        )
-
-    if strategy["type"] == "trend_pullback":
-
-        return bool(
-            row["ema_9"] > row["ema_21"]
-            and row["macd_line"] > row["macd_signal"]
-            and row["low"] <= row["ema_9"]
-            and row["close"] > row["ema_9"]
-        )
-
-    if strategy["type"] == "fvg":
-
-        if i < 3:
-            return False
-
-        first_candle = df.iloc[i - 3]
-        gap_candle = df.iloc[i - 1]
-
-        gap_bottom = float(first_candle["high"])
-        gap_top = float(gap_candle["low"])
-
-        gap_exists = gap_top > gap_bottom
-
-        retests_gap = (
-            row["low"] <= gap_top
-            and row["high"] >= gap_bottom
-        )
-
-        closes_in_gap = (
-            row["close"] >= gap_bottom
-            and row["close"] <= gap_top
-        )
-
-        return bool(
-            gap_exists
-            and retests_gap
-            and closes_in_gap
-        )
-
-    if strategy["type"] == "sweep":
-
-        lookback = strategy.get("range_lookback", 12)
-
-        start = max(0, i - lookback)
-        prior_range = df.iloc[start:i]
-
-        if len(prior_range) < 5:
-            return False
-
-        range_low = prior_range["low"].min()
-
-        return bool(
-            row["low"] < range_low
-            and row["close"] > row["open"]
-        )
-
-    return False
-
-
-# ============================================================
-# LIVE BUY AND SELL SIGNAL CONDITIONS
+# STRATEGIES — BUY AND SELL
 # ============================================================
 
 def strategy_direction(df, i, strategy):
+    """Return BUY, SELL, or None using completed candle i."""
 
     row = df.iloc[i]
 
-    if strategy["type"] == "trend_pullback":
+    if strategy["type"] == "mean_reversion":
+
+        if (
+            pd.isna(row["bb_lower"])
+            or pd.isna(row["bb_upper"])
+            or pd.isna(row["rsi"])
+        ):
+            return None
+
+        if (
+            row["close"] <= row["bb_lower"]
+            and row["rsi"] < strategy["rsi_limit"]
+            and row["close"] > row["ema_50"]
+        ):
+            return "BUY"
+
+        if (
+            row["close"] >= row["bb_upper"]
+            and row["rsi"] > (100 - strategy["rsi_limit"])
+            and row["close"] < row["ema_50"]
+        ):
+            return "SELL"
+
+    elif strategy["type"] == "trend_pullback":
 
         if (
             row["ema_9"] > row["ema_21"]
@@ -312,7 +230,6 @@ def strategy_direction(df, i, strategy):
     elif strategy["type"] == "fvg":
 
         if i >= 3:
-
             first = df.iloc[i - 3]
             gap = df.iloc[i - 1]
 
@@ -368,60 +285,7 @@ def strategy_direction(df, i, strategy):
     return None
 
 
-# ============================================================
-# STRATEGY BUILDER
-# ============================================================
-
-def build_strategies():
-
-    strategies = [
-        {
-            "name": "Mean-Reversion Fading",
-            "type": "mean_reversion",
-            "rsi_limit": 35,
-            "generated": False,
-        },
-        {
-            "name": "Trend-Following Pullback",
-            "type": "trend_pullback",
-            "generated": False,
-        },
-        {
-            "name": "SMC FVG Retest",
-            "type": "fvg",
-            "generated": False,
-        },
-        {
-            "name": "Momentum Sweep Breakout",
-            "type": "sweep",
-            "range_lookback": 12,
-            "generated": False,
-        },
-    ]
-
-    for rsi_limit in [25, 30, 40, 45]:
-
-        strategies.append({
-            "name": f"Joey Generated Mean Reversion RSI<{rsi_limit}",
-            "type": "mean_reversion",
-            "rsi_limit": rsi_limit,
-            "generated": True,
-        })
-
-    for lookback in [8, 10, 16, 20]:
-
-        strategies.append({
-            "name": f"Joey Generated Sweep Range {lookback}",
-            "type": "sweep",
-            "range_lookback": lookback,
-            "generated": True,
-        })
-
-    return strategies
-
-
 def live_strategy_specs(symbol):
-
     wanted = LIVE_STRATEGIES.get(symbol, [])
 
     return [
@@ -431,7 +295,7 @@ def live_strategy_specs(symbol):
 
 
 # ============================================================
-# LIVE SIGNAL ALERTS
+# LIVE SIGNAL DISPLAY
 # ============================================================
 
 def send_live_signal(
@@ -444,15 +308,22 @@ def send_live_signal(
     candle_epoch
 ):
 
+    side = "BUY" if direction == "BUY" else "SELL"
+
+    marker = "🟢📈" if side == "BUY" else "🔴📉"
+
     message = (
-        f" 🚨 **JOEY AI LIVE SIGNAL **🚨 | {symbol} | M5**\n"
-        f"Direction: **{direction}**\n"
-        f"💵Strategy: **{strategy}**\n"
-        f"📌Entry reference: `{entry:.5f}`\n"
-        f"🛑Stop loss: `{stop:.5f}`\n"
-        f"✅Take profit (1:2 RR): `{target:.5f}`\n"
-        f"Candle close epoch: `{candle_epoch}`\n"
-        f"Paper signal only — no order placed."
+        f"🚨 **JOEY AI — LIVE M5 SIGNAL** 🚨\n"
+        f"{marker} **{side} | {symbol}**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🧠 Strategy: **{strategy}**\n"
+        f"🎯 Entry: `{entry:.5f}`\n"
+        f"🛑 Stop Loss: `{stop:.5f}`\n"
+        f"🏁 Take Profit: `{target:.5f}`\n"
+        f"⚖️ Risk/Reward: **1:2**\n"
+        f"🕯️ Candle close: `{candle_epoch}`\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📡 LIVE SIGNAL — PAPER ONLY; NO ORDER PLACED"
     )
 
     print(
@@ -461,7 +332,6 @@ def send_live_signal(
     )
 
     if DISCORD_WEBHOOK_URL:
-
         try:
             import requests
 
@@ -472,17 +342,14 @@ def send_live_signal(
             ).raise_for_status()
 
         except Exception as exc:
-            print(
-                f"Discord signal warning: {exc}",
-                flush=True
-            )
+            print(f"Discord signal warning: {exc}", flush=True)
 
 
 def evaluate_live_signals(symbol, raw_df):
 
     df = calculate_indicators(raw_df)
 
-    # Use the previous candle because the last candle is forming.
+    # Use the previous candle because the latest candle may still be forming.
     i = len(df) - 2
 
     if i < 60:
@@ -493,11 +360,7 @@ def evaluate_live_signals(symbol, raw_df):
 
     for strategy in live_strategy_specs(symbol):
 
-        direction = strategy_direction(
-            df,
-            i,
-            strategy
-        )
+        direction = strategy_direction(df, i, strategy)
 
         if not direction:
             continue
@@ -561,12 +424,69 @@ def evaluate_live_signals(symbol, raw_df):
 
 
 # ============================================================
-# CHRONOLOGICAL BACKTEST
+# STRATEGY GENERATION
+# ============================================================
+
+def build_strategies():
+
+    strategies = []
+
+    strategies.extend([
+        {
+            "name": "Mean-Reversion Fading",
+            "type": "mean_reversion",
+            "rsi_limit": 35,
+            "generated": False,
+        },
+        {
+            "name": "Trend-Following Pullback",
+            "type": "trend_pullback",
+            "generated": False,
+        },
+        {
+            "name": "SMC FVG Retest",
+            "type": "fvg",
+            "generated": False,
+        },
+        {
+            "name": "Momentum Sweep Breakout",
+            "type": "sweep",
+            "range_lookback": 12,
+            "generated": False,
+        },
+    ])
+
+    for rsi_limit in [25, 30, 40, 45]:
+
+        strategies.append({
+            "name": f"Joey Generated Mean Reversion RSI<{rsi_limit}",
+            "type": "mean_reversion",
+            "rsi_limit": rsi_limit,
+            "generated": True,
+        })
+
+    for lookback in [8, 10, 16, 20]:
+
+        strategies.append({
+            "name": f"Joey Generated Sweep Range {lookback}",
+            "type": "sweep",
+            "range_lookback": lookback,
+            "generated": True,
+        })
+
+    return strategies
+
+
+# ============================================================
+# CHRONOLOGICAL BACKTEST — BUY AND SELL
 # ============================================================
 
 def backtest(df, strategy, start_i, end_i):
 
     trades = []
+    buy_trades = 0
+    sell_trades = 0
+
     equity_r = 0.0
     peak_r = 0.0
     max_dd = 0.0
@@ -575,49 +495,69 @@ def backtest(df, strategy, start_i, end_i):
 
     while i < min(end_i - 1, len(df) - 1):
 
-        if not strategy_signal(df, i, strategy):
+        direction = strategy_direction(df, i, strategy)
+
+        if direction not in ("BUY", "SELL"):
             i += 1
             continue
 
+        # Enter at the next candle's open.
         entry_i = i + 1
         entry = float(df.iloc[entry_i]["open"])
 
-        swing_start = max(
-            0,
-            i - SWING_LOOKBACK + 1
-        )
+        swing_start = max(0, i - SWING_LOOKBACK + 1)
 
-        swing_low = float(
-            df.iloc[swing_start:i + 1]["low"].min()
-        )
+        if direction == "BUY":
 
-        sl = swing_low * (1 - STOP_BUFFER)
+            swing = float(
+                df.iloc[swing_start:i + 1]["low"].min()
+            )
 
-        if sl >= entry:
-            sl = entry - (entry * 0.005)
+            sl = swing * (1 - STOP_BUFFER)
 
-        risk = entry - sl
+            if sl >= entry:
+                sl = entry - entry * 0.005
 
-        if risk <= 0:
+            risk = entry - sl
+            tp = entry + risk * RISK_REWARD
+
+        else:
+
+            swing = float(
+                df.iloc[swing_start:i + 1]["high"].max()
+            )
+
+            sl = swing * (1 + STOP_BUFFER)
+
+            if sl <= entry:
+                sl = entry + entry * 0.005
+
+            risk = sl - entry
+            tp = entry - risk * RISK_REWARD
+
+        if risk <= 0 or tp <= 0:
             i += 1
             continue
-
-        tp = entry + (risk * RISK_REWARD)
 
         result_r = None
         exit_i = None
 
-        for j in range(
-            entry_i,
-            min(end_i, len(df))
-        ):
+        for j in range(entry_i, min(end_i, len(df))):
 
             bar_low = float(df.iloc[j]["low"])
             bar_high = float(df.iloc[j]["high"])
 
-            hit_sl = bar_low <= sl
-            hit_tp = bar_high >= tp
+            if direction == "BUY":
 
+                hit_sl = bar_low <= sl
+                hit_tp = bar_high >= tp
+
+            else:
+
+                hit_sl = bar_high >= sl
+                hit_tp = bar_low <= tp
+
+            # Conservative: assume stop loss first if both are touched.
             if hit_sl and hit_tp:
                 result_r = -1.0
                 exit_i = j
@@ -639,37 +579,39 @@ def backtest(df, strategy, start_i, end_i):
 
         trades.append(result_r)
 
+        if direction == "BUY":
+            buy_trades += 1
+        else:
+            sell_trades += 1
+
         equity_r += result_r
         peak_r = max(peak_r, equity_r)
-        max_dd = max(
-            max_dd,
-            peak_r - equity_r
-        )
+        max_dd = max(max_dd, peak_r - equity_r)
 
+        # One open trade per strategy at a time.
         i = exit_i + 1
 
     wins = [x for x in trades if x > 0]
     losses = [x for x in trades if x < 0]
 
     total = len(trades)
+
     gross_win = sum(wins)
     gross_loss = abs(sum(losses))
 
     return {
         "trades": total,
+        "buy_trades": buy_trades,
+        "sell_trades": sell_trades,
         "win_rate": (
             len(wins) / total * 100
-            if total else 0.0
-        ),
+        ) if total else 0.0,
         "profit_factor": (
             gross_win / gross_loss
-            if gross_loss
-            else (99.0 if gross_win else 0.0)
-        ),
+        ) if gross_loss else (99.0 if gross_win else 0.0),
         "expectancy_r": (
             sum(trades) / total
-            if total else 0.0
-        ),
+        ) if total else 0.0,
         "net_r": sum(trades),
         "max_drawdown_r": max_dd,
     }
@@ -701,26 +643,13 @@ def evaluate_market(symbol, raw_df):
 
     for strategy in strategies:
 
-        train = backtest(
-            df,
-            strategy,
-            60,
-            train_end
-        )
+        train = backtest(df, strategy, 60, train_end)
 
         validation = backtest(
-            df,
-            strategy,
-            train_end,
-            validation_end
+            df, strategy, train_end, validation_end
         )
 
-        test = backtest(
-            df,
-            strategy,
-            test_start,
-            n
-        )
+        test = backtest(df, strategy, test_start, n)
 
         rows.append({
             "name": strategy["name"],
@@ -741,8 +670,7 @@ def evaluate_market(symbol, raw_df):
     )
 
     original_rows = [
-        x for x in rows
-        if not x["generated"]
+        x for x in rows if not x["generated"]
     ]
 
     original_eligible = [
@@ -750,10 +678,7 @@ def evaluate_market(symbol, raw_df):
         if x["test"]["trades"] >= 5
     ]
 
-    benchmark_pool = (
-        original_eligible
-        or original_rows
-    )
+    benchmark_pool = original_eligible or original_rows
 
     benchmark = max(
         benchmark_pool,
@@ -787,14 +712,10 @@ def evaluate_market(symbol, raw_df):
         if passes:
             promoted.append(candidate)
 
-    selected = (
-        max(
-            promoted,
-            key=lambda x: x["test"]["expectancy_r"]
-        )
-        if promoted
-        else benchmark
-    )
+    selected = max(
+        promoted,
+        key=lambda x: x["test"]["expectancy_r"],
+    ) if promoted else benchmark
 
     return {
         "symbol": symbol,
@@ -814,7 +735,7 @@ def evaluate_market(symbol, raw_df):
 
 
 # ============================================================
-# DERIV HISTORICAL CANDLE REQUESTS
+# DERIV DATA REQUESTS
 # ============================================================
 
 async def request_history(ws, symbol):
@@ -862,21 +783,27 @@ async def run_all_markets(ws):
     for symbol in SYMBOLS:
 
         try:
-            df = await request_history(
-                ws,
-                symbol
-            )
 
-            print(
-                f"{symbol}: received {len(df)} M5 candles "
-                f"(target {HISTORY_COUNT}).",
-                flush=True
-            )
+            df = await request_history(ws, symbol)
+
+            if len(df) < HISTORY_COUNT:
+
+                print(
+                    f"{symbol}: received {len(df)} candles; "
+                    f"requested {HISTORY_COUNT}.",
+                    flush=True
+                )
+
+            else:
+
+                print(
+                    f"{symbol}: loaded {len(df)} M5 candles.",
+                    flush=True
+                )
 
             completed_epoch = (
                 int(df.iloc[-2]["epoch"])
-                if len(df) >= 2
-                else None
+                if len(df) >= 2 else None
             )
 
             if (
@@ -886,22 +813,14 @@ async def run_all_markets(ws):
 
                 last_epoch_by_symbol[symbol] = completed_epoch
 
-                evaluate_live_signals(
-                    symbol,
-                    df
-                )
+                evaluate_live_signals(symbol, df)
 
-                report = evaluate_market(
-                    symbol,
-                    df
-                )
+                report = evaluate_market(symbol, df)
 
                 if report:
+
                     print_report(report)
-                    send_discord_report(
-                        symbol,
-                        report
-                    )
+                    send_discord_report(symbol, report)
 
                     last_report_by_symbol[symbol] = report
 
@@ -965,7 +884,8 @@ def print_report(report):
             f"WR {row['win_rate']:.1f}% | "
             f"PF {row['profit_factor']:.2f} | "
             f"Exp {row['expectancy_r']:.2f}R | "
-            f"Trades {row['trades']} | "
+            f"Trades {row['trades']} "
+            f"(B {row['buy_trades']}/S {row['sell_trades']}) | "
             f"DD {row['max_drawdown_r']:.1f}R",
             flush=True
         )
@@ -974,7 +894,7 @@ def print_report(report):
 
 
 # ============================================================
-# HISTORY CONNECTION
+# HISTORY FEED
 # ============================================================
 
 async def history_poll_loop():
@@ -1003,14 +923,12 @@ async def history_poll_loop():
                 while True:
 
                     await run_all_markets(ws)
-
                     await asyncio.sleep(POLL_SECONDS)
 
         except Exception as exc:
 
             print(
-                f"HISTORY FEED ERROR: "
-                f"{type(exc).__name__}: {exc!r}",
+                f"HISTORY FEED ERROR: {type(exc).__name__}: {exc!r}",
                 flush=True
             )
 
@@ -1018,7 +936,7 @@ async def history_poll_loop():
 
 
 # ============================================================
-# LIVE TICK CONNECTION
+# LIVE TICK FEED
 # ============================================================
 
 async def live_tick_loop():
@@ -1027,10 +945,7 @@ async def live_tick_loop():
 
         try:
 
-            print(
-                "Connecting live tick stream",
-                flush=True
-            )
+            print("Connecting live tick stream", flush=True)
 
             async with websockets.connect(
                 PUBLIC_URI,
@@ -1056,7 +971,6 @@ async def live_tick_loop():
                 async for raw in ws:
 
                     message = json.loads(raw)
-
                     tick = message.get("tick")
 
                     if tick:
@@ -1078,17 +992,12 @@ async def live_tick_loop():
         except Exception as exc:
 
             print(
-                f"LIVE TICK FEED ERROR: "
-                f"{type(exc).__name__}: {exc!r}",
+                f"LIVE TICK FEED ERROR: {type(exc).__name__}: {exc!r}",
                 flush=True
             )
 
             await asyncio.sleep(5)
 
-
-# ============================================================
-# START BOTH CONNECTIONS
-# ============================================================
 
 async def start_deriv_pipeline():
 
@@ -1121,28 +1030,23 @@ if __name__ == "__main__":
         flush=True
     )
 
-    print(
-        "TIMEFRAME: M5",
-        flush=True
-    )
+    print("TIMEFRAME: M5", flush=True)
 
     print(
         f"HISTORY TARGET: {HISTORY_COUNT} candles per market",
         flush=True
     )
 
+    print("ORIGINAL STRATEGIES: 4", flush=True)
+    print("GENERATED STRATEGY VARIATIONS: 8", flush=True)
+
     print(
-        "ORIGINAL STRATEGIES: 4",
+        "BACKTEST: BUY + SELL | RISK REWARD: 1:2",
         flush=True
     )
 
     print(
-        "GENERATED STRATEGY VARIATIONS: 8",
-        flush=True
-    )
-
-    print(
-        "RISK REWARD: 1:2 | LIVE BUY/SELL SIGNALS AFTER M5 CLOSE",
+        "LIVE SIGNALS: BUY + SELL AFTER M5 CLOSE",
         flush=True
     )
 
@@ -1164,15 +1068,12 @@ if __name__ == "__main__":
 
         try:
 
-            asyncio.run(
-                start_deriv_pipeline()
-            )
+            asyncio.run(start_deriv_pipeline())
 
         except Exception as exc:
 
             print(
-                f"MAIN LOOP ERROR: "
-                f"{type(exc).__name__}: {exc!r}",
+                f"MAIN LOOP ERROR: {type(exc).__name__}: {exc!r}",
                 flush=True
             )
 
