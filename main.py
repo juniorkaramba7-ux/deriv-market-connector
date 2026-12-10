@@ -5,6 +5,7 @@ import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import requests
 import websockets
 import pandas as pd
 import numpy as np
@@ -59,6 +60,14 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_HEAD(self):
+        # Some uptime pingers (e.g. UptimeRobot) use HEAD requests.
+        body = b"Joey AI Strategy Intelligence Engine Active."
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+
     def log_message(self, *args):
         pass
 
@@ -66,6 +75,35 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 def run_health_server():
     port = int(os.getenv("PORT", 10000))
     HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever()
+
+
+# ============================================================
+# KEEP-ALIVE (stops Render free plan from sleeping after 15 min)
+# ============================================================
+
+KEEP_ALIVE_SECONDS = 600  # ping every 10 minutes
+
+
+def keep_alive_loop():
+    url = os.getenv("RENDER_EXTERNAL_URL")
+
+    if not url:
+        print(
+            "KEEP-ALIVE: RENDER_EXTERNAL_URL not set; "
+            "self-ping disabled (use UptimeRobot instead).",
+            flush=True
+        )
+        return
+
+    print(f"KEEP-ALIVE: pinging {url} every {KEEP_ALIVE_SECONDS}s", flush=True)
+
+    while True:
+        time.sleep(KEEP_ALIVE_SECONDS)
+
+        try:
+            requests.get(url, timeout=15)
+        except Exception as exc:
+            print(f"Keep-alive warning: {exc}", flush=True)
 
 
 # ============================================================
@@ -77,8 +115,6 @@ def send_discord_report(symbol, report):
         return
 
     try:
-        import requests
-
         lines = [
             f"**{symbol} | M5 | historical-candle evaluation**",
             f"Original benchmark winner: **{report['benchmark_winner']}**",
@@ -333,8 +369,6 @@ def send_live_signal(
 
     if DISCORD_WEBHOOK_URL:
         try:
-            import requests
-
             requests.post(
                 DISCORD_WEBHOOK_URL,
                 json={"content": message},
@@ -1015,6 +1049,11 @@ if __name__ == "__main__":
 
     threading.Thread(
         target=run_health_server,
+        daemon=True
+    ).start()
+
+    threading.Thread(
+        target=keep_alive_loop,
         daemon=True
     ).start()
 
