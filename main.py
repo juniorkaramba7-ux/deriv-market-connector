@@ -1,72 +1,460 @@
 import os
-import time
 import json
+import time
 import asyncio
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 import websockets
-import pandas as pd
-import numpy as np
 
 # ============================================================
-# JOEY AI - MULTI-MARKET STRATEGY INTELLIGENCE ENGINE
+# JOEY AI - 5-MODEL ICT ENGINE (Python port of the Pine script)
 # ============================================================
 
-DERIV_TOKEN = os.getenv("DERIV_TOKEN")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
-
-SYMBOLS = ["R_10", "R_25", "R_75", "R_100"]
-TIMEFRAME_SECS = 300
-HISTORY_COUNT = 2000
-RISK_REWARD = 2.0
-SWING_LOOKBACK = 10
-STOP_BUFFER = 0.001
-POLL_SECONDS = 10
-
 PUBLIC_URI = "wss://api.derivws.com/trading/v1/options/ws/public"
 
-BASE_STRATEGIES = [
-    "Mean-Reversion Fading",
-    "Trend-Following Pullback",
-    "SMC FVG Retest",
-    "Momentum Sweep Breakout",
-]
-
-last_epoch_by_symbol = {}
-last_report_by_symbol = {}
-last_signal_keys = set()
-live_tick_prices = {}
-
-LIVE_STRATEGIES = {
-    "R_100": ["Trend-Following Pullback", "SMC FVG Retest"],
-    "R_75": ["Trend-Following Pullback"],
-    "R_25": ["Momentum Sweep Breakout"],
-    "R_10": ["Joey Generated Sweep Range 8"],
+# name, enabled models, SMT partner
+MARKETS = {
+    "frxXAUUSD": {"name": "GOLD", "models": {1, 2, 3, 4, 5}, "smt": "frxXAGUSD"},
+    "R_25": {"name": "Volatility 25", "models": {1, 2, 5}, "smt": None},
+    "R_100": {"name": "Volatility 100", "models": {1, 2, 5}, "smt": None},
 }
+
+TF = 60              # 1 minute
+HTF = 900            # 15 minute bias ("Auto" on 1m)
+HISTORY = 5000       # candles used for signals and win rate
+
+# ---- Script settings (Standard mode) ----
+DISP_ATR = 0.5
+BODY_PCT = 0.5
+MIN_DEPTH = 0.0
+MAX_SHIFT = 30
+GAP_ATR = 0.0
+PIV = 3
+SL_BUF = 0.15
+RETEST_BARS = 20
 
 
 # ============================================================
-# RENDER HEALTH SERVER
+# INDICATORS
+# ============================================================
+
+def atr14(h, l, c):
+    out, tr_sum, prev = [], 0.0, None
+    for i in range(len(c)):
+        tr = h[i] - l[i]
+        if i:
+            tr = max(tr, abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+        if i < 14:
+            tr_sum += tr
+            prev = tr_sum / 14 if i == 13 else None
+        else:
+            prev = (prev * 13 + tr) / 14
+        out.append(prev)
+    return out
+
+
+def htf_bias(bars):
+    """Previous closed 15m close and EMA50 for every 1m bar."""
+    buckets = []
+    for b in bars:
+        key = b["epoch"] // HTF
+        if buckets and buckets[-1][0] == key:
+            buckets[-1][1] = b["close"]
+        else:
+            buckets.append([key, b["close"]])
+
+    closes = [x[1] for x in buckets]
+    ema = [None] * len(closes)
+    if len(closes) >= 50:
+        ema[49] = sum(closes[:50]) / 50
+        for i in range(50, len(closes)):
+            ema[i] = ema[i - 1] + (2 / 51) * (closes[i] - ema[i - 1])
+
+    prev = {buckets[i][0]: (closes[i - 1], ema[i - 1]) for i in range(1, len(buckets))}
+    return [prev.get(b["epoch"] // HTF, (None, None)) for b in bars]
+
+
+# ============================================================
+# ENGINE (shorts are mirrored longs: d = -1)
+# ============================================================
+
+class Engine:
+    def __init__(self, d, models, o, h, l, c, si, atr, bias):
+        self.d = d
+        self.models = models
+        self.o = [d * x for x in o]
+        self.c = [d * x for x in c]
+        self.h = h if d == 1 else [-x for x in l]
+        self.l = l if d == 1 else [-x for x in h]
+        self.si = si
+        self.atr = atr
+        self.bias = bias
+        self.liq = self.liq_smt = self.swing_hi = self.swing_hi_bar = None
+        self.sw = self.ext = self.mss_lvl = self.piv_bar = None
+        self.mss_bar = self.arm_bar = None
+        self.smt = False
+        self.zones = [None] * 5
+
+    def body_ok(self, i):
+        return self.c[i] - self.o[i] >= BODY_PCT * (self.h[i] - self.l[i])
+
+    def step(self, i):
+        o, h, l, c = self.o, self.h, self.l, self.c
+        atr = self.atr[i]
+        if atr is None:
+            return 0, None
+
+        # Pivots (swing points confirmed PIV bars later)
+        m = i - PIV
+        if m - PIV >= 0:
+            if (all(l[m] <= l[k] for k in range(m - PIV, m))
+                    and all(l[m] < l[k] for k in range(m + 1, i + 1))):
+                self.liq = l[m]
+                self.liq_smt = self.si[m] if self.si else None
+            if (all(h[m] >= h[k] for k in range(m - PIV, m))
+                    and all(h[m] > h[k] for k in range(m + 1, i + 1))):
+                self.swing_hi = h[m]
+                self.swing_hi_bar = m
+
+        # 1) Real sweep
+        if self.liq is not None and l[i] < self.liq:
+            deep = self.liq - l[i] >= MIN_DEPTH * atr
+            if (c[i] > self.liq and deep and self.swing_hi is not None
+                    and self.swing_hi > c[i]):
+                self.sw = i
+                self.ext = l[i]
+                self.mss_lvl = self.swing_hi
+                self.piv_bar = self.swing_hi_bar
+                self.smt = False
+                if self.si and self.liq_smt is not None and i >= 2:
+                    self.smt = min(self.si[i - 2:i + 1]) > self.liq_smt
+                self.mss_bar = self.arm_bar = None
+                self.zones = [None] * 5
+            self.liq = None
+
+        # Invalidation
+        if self.sw is not None and i > self.sw:
+            too_slow = self.mss_bar is None and i - self.sw > MAX_SHIFT
+            stale = self.arm_bar is not None and i - self.arm_bar > RETEST_BARS
+            if l[i] < self.ext or too_slow or stale:
+                self.sw = None
+
+        # 2) Real MSS with displacement
+        if (self.sw is not None and self.mss_bar is None and i > self.sw
+                and c[i] > self.mss_lvl):
+            disp = any(
+                i - k > self.sw
+                and c[i - k] - o[i - k] >= DISP_ATR * atr
+                and self.body_ok(i - k)
+                for k in range(3)
+            )
+            if disp:
+                self.mss_bar = i
+            else:
+                self.sw = None
+
+        # 3) Build zones
+        new_arm = False
+        ready = self.mss_bar is not None and i == self.mss_bar + 1
+        if self.sw is not None and i > self.sw and (self.arm_bar is None or ready):
+            new_arm = self.build_zones(i, atr, ready)
+
+        # 4) Entry
+        mask, stop = 0, None
+        if self.sw is not None and self.arm_bar is not None:
+            hc, he = self.bias[i]
+            bias_ok = hc is not None and he is not None and self.d * hc > self.d * he
+            for z, zone in enumerate(self.zones):
+                if zone is None:
+                    continue
+                bot, top = zone
+                touch = i > self.arm_bar and l[i] <= top and c[i] >= bot
+                if touch and bias_ok and c[i] > self.ext:
+                    mask |= 1 << z
+                if i > self.arm_bar and c[i] < bot:
+                    self.zones[z] = None
+            if mask:
+                stop = self.d * (self.ext - SL_BUF * atr)
+                self.sw = None
+        return mask, stop
+
+    def build_zones(self, i, atr, ready):
+        o, h, l, c = self.o, self.h, self.l, self.c
+        age = i - self.sw
+        fvg = bear = None
+
+        # Bullish FVG in the up leg
+        for k in range(age):
+            if i - k - 2 < 0:
+                break
+            if l[i - k] - h[i - k - 2] > GAP_ATR * atr and self.body_ok(i - k - 1):
+                fvg = (h[i - k - 2], l[i - k])
+
+        # Bearish FVG in the down leg
+        for k in range(age, age + 16):
+            if i - k - 2 < 0:
+                break
+            if l[i - k - 2] - h[i - k] > GAP_ATR * atr:
+                bear = (h[i - k], l[i - k - 2])
+                break
+
+        def overlap(a, b):
+            if not a or not b:
+                return None
+            bot, top = max(a[0], b[0]), min(a[1], b[1])
+            return (bot, top) if top > bot else None
+
+        bpr = overlap(fvg, bear)
+        if 2 in self.models and bpr:
+            if ready or self.mss_bar is None:
+                self.zones[1] = bpr
+
+        if ready:
+            breaker = None
+            start = i - self.piv_bar
+            for j in range(start, start + 6):
+                if i - j < 0:
+                    break
+                if c[i - j] > o[i - j]:
+                    breaker = (l[i - j], h[i - j])
+                    break
+            if 1 in self.models and fvg:
+                self.zones[0] = fvg
+            if 3 in self.models and self.smt and bear and c[i] > bear[1]:
+                self.zones[2] = bear
+            if 4 in self.models and self.smt and breaker:
+                self.zones[3] = breaker
+            if 5 in self.models and overlap(fvg, breaker):
+                self.zones[4] = overlap(fvg, breaker)
+
+        # 50% discount filter
+        top_price = max(h[i - age:i + 1])
+        eq = top_price - 0.5 * (top_price - self.ext)
+        new_arm = False
+        for z, zone in enumerate(self.zones):
+            if zone is None:
+                continue
+            if (zone[0] + zone[1]) / 2 <= eq:
+                new_arm = True
+            else:
+                self.zones[z] = None
+        if new_arm:
+            self.arm_bar = i
+        return new_arm
+
+
+# ============================================================
+# REPLAY: signals + one-trade-at-a-time win rate
+# ============================================================
+
+def replay(bars, models, partner=None):
+    o = [b["open"] for b in bars]
+    h = [b["high"] for b in bars]
+    l = [b["low"] for b in bars]
+    c = [b["close"] for b in bars]
+    atr = atr14(h, l, c)
+    bias = htf_bias(bars)
+
+    si_long = si_short = None
+    if partner:
+        by_epoch = {b["epoch"]: b for b in partner}
+        last = partner[0]
+        si_long, si_short = [], []
+        for b in bars:
+            last = by_epoch.get(b["epoch"], last)
+            si_long.append(last["low"])
+            si_short.append(-last["high"])
+
+    longs = Engine(1, models, o, h, l, c, si_long, atr, bias)
+    shorts = Engine(-1, models, o, h, l, c, si_short, atr, bias)
+
+    stats = {k: [0, 0] for k in ("1:1", "1:2")}   # [wins, resolved]
+    trade = None
+    signal = None
+
+    def score(key, won):
+        stats[key][1] += 1
+        stats[key][0] += int(won)
+
+    for i in range(len(bars)):
+        long_mask, long_stop = longs.step(i)
+        short_mask, short_stop = shorts.step(i)
+        signal = None
+
+        if trade:
+            buy = trade["side"] == "BUY"
+            sl_hit = l[i] <= trade["sl"] if buy else h[i] >= trade["sl"]
+            hit1 = h[i] >= trade["tp1"] if buy else l[i] <= trade["tp1"]
+            hit2 = h[i] >= trade["tp2"] if buy else l[i] <= trade["tp2"]
+            if sl_hit:
+                if not trade["got1"]:
+                    score("1:1", False)
+                score("1:2", False)
+                trade = None
+            else:
+                if hit1 and not trade["got1"]:
+                    trade["got1"] = True
+                    score("1:1", True)
+                if hit2:
+                    score("1:2", True)
+                    trade = None
+
+        if trade is None:
+            if long_mask and c[i] > long_stop:
+                side, mask, sl, d = "BUY", long_mask, long_stop, 1
+            elif short_mask and c[i] < short_stop:
+                side, mask, sl, d = "SELL", short_mask, short_stop, -1
+            else:
+                continue
+            risk = abs(c[i] - sl)
+            trade = {
+                "side": side,
+                "entry": c[i],
+                "sl": sl,
+                "tp1": c[i] + d * risk,
+                "tp2": c[i] + d * 2 * risk,
+                "got1": False,
+                "epoch": bars[i]["epoch"],
+                "models": [z + 1 for z in range(5) if mask & (1 << z)],
+            }
+            signal = dict(trade)
+
+    return signal, stats
+
+
+# ============================================================
+# DISCORD
+# ============================================================
+
+def post_discord(message):
+    print("\n" + message + "\n", flush=True)
+    if not DISCORD_WEBHOOK_URL:
+        return
+    try:
+        requests.post(
+            DISCORD_WEBHOOK_URL, json={"content": message}, timeout=10
+        ).raise_for_status()
+    except Exception as exc:
+        print(f"Discord warning: {exc}", flush=True)
+
+
+def format_signal(name, s, stats):
+    def wr(key):
+        wins, total = stats[key]
+        return f"{wins / total * 100:.0f}% ({wins}/{total})" if total else "no trades yet"
+
+    marker = "🟢" if s["side"] == "BUY" else "🔴"
+    when = datetime.fromtimestamp(s["epoch"] + TF, timezone.utc).strftime("%H:%M UTC")
+    models = ", ".join(f"M{m}" for m in s["models"])
+    return (
+        f"{marker} **{s['side']} | {name} | 1m**\n"
+        f"Models: {models}\n"
+        f"Entry: `{s['entry']:.3f}`\n"
+        f"Stop Loss: `{s['sl']:.3f}`\n"
+        f"TP 1:1: `{s['tp1']:.3f}`\n"
+        f"TP 1:2: `{s['tp2']:.3f}`\n"
+        f"Win rate 1:1: {wr('1:1')}\n"
+        f"Win rate 1:2: {wr('1:2')}\n"
+        f"Time: {when} | signal only, no order placed"
+    )
+
+
+# ============================================================
+# DERIV DATA
+# ============================================================
+
+cache = {}
+last_done = {}
+
+
+async def fetch(ws, symbol, count):
+    await ws.send(json.dumps({
+        "ticks_history": symbol,
+        "adjust_start_time": 1,
+        "count": count,
+        "end": "latest",
+        "style": "candles",
+        "granularity": TF,
+    }))
+    data = json.loads(await asyncio.wait_for(ws.recv(), timeout=25))
+    if "error" in data:
+        raise RuntimeError(f"{symbol}: {data['error']}")
+    return [
+        {k: (int(x[k]) if k == "epoch" else float(x[k]))
+         for k in ("epoch", "open", "high", "low", "close")}
+        for x in data.get("candles", [])
+    ]
+
+
+async def get_candles(ws, symbol):
+    """Full history once, then only the newest candles."""
+    old = cache.get(symbol)
+    new = await fetch(ws, symbol, 20 if old else HISTORY)
+    if old and new and new[0]["epoch"] > old[-1]["epoch"]:
+        old = None                      # gap: reload everything
+        new = await fetch(ws, symbol, HISTORY)
+    merged = {b["epoch"]: b for b in (old or []) + new}
+    cache[symbol] = [merged[e] for e in sorted(merged)][-HISTORY:]
+    now = time.time()
+    return [b for b in cache[symbol] if b["epoch"] + TF <= now]   # closed only
+
+
+async def scan(ws):
+    for symbol, cfg in MARKETS.items():
+        try:
+            bars = await get_candles(ws, symbol)
+            if len(bars) < 800:
+                print(f"{symbol}: only {len(bars)} candles, waiting.", flush=True)
+                continue
+            newest = bars[-1]["epoch"]
+            if newest == last_done.get(symbol):
+                continue
+            partner = await get_candles(ws, cfg["smt"]) if cfg["smt"] else None
+            signal, stats = replay(bars, cfg["models"], partner)
+            last_done[symbol] = newest
+            fresh = time.time() - (newest + TF) < 120     # skip closed market
+            print(f"{cfg['name']}: checked candle {newest}", flush=True)
+            if signal and fresh:
+                post_discord(format_signal(cfg["name"], signal, stats))
+        except (websockets.ConnectionClosed, asyncio.TimeoutError):
+            raise
+        except Exception as exc:
+            print(f"{symbol} error: {type(exc).__name__}: {exc}", flush=True)
+
+
+async def run_bot():
+    while True:
+        try:
+            async with websockets.connect(
+                PUBLIC_URI, open_timeout=20, ping_interval=20,
+                ping_timeout=20, max_size=None
+            ) as ws:
+                print("DERIV CONNECTION SUCCESSFUL", flush=True)
+                while True:
+                    await scan(ws)
+                    # wake 2 seconds after the next minute closes
+                    await asyncio.sleep(TF - time.time() % TF + 2)
+        except Exception as exc:
+            print(f"FEED ERROR: {type(exc).__name__}: {exc!r}", flush=True)
+            await asyncio.sleep(5)
+
+
+# ============================================================
+# RENDER HEALTH SERVER + KEEP ALIVE
 # ============================================================
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = b"Joey AI Strategy Intelligence Engine Active."
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
     def do_HEAD(self):
-        # Some uptime pingers (e.g. UptimeRobot) use HEAD requests.
-        body = b"Joey AI Strategy Intelligence Engine Active."
         self.send_response(200)
-        self.send_header("Content-type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+
+    def do_GET(self):
+        self.do_HEAD()
+        self.wfile.write(b"Joey AI 5-Model Engine Active.")
 
     def log_message(self, *args):
         pass
@@ -77,1048 +465,18 @@ def run_health_server():
     HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever()
 
 
-# ============================================================
-# KEEP-ALIVE (stops Render free plan from sleeping after 15 min)
-# ============================================================
-
-KEEP_ALIVE_SECONDS = 600  # ping every 10 minutes
-
-
 def keep_alive_loop():
     url = os.getenv("RENDER_EXTERNAL_URL")
-
-    if not url:
-        print(
-            "KEEP-ALIVE: RENDER_EXTERNAL_URL not set; "
-            "self-ping disabled (use UptimeRobot instead).",
-            flush=True
-        )
-        return
-
-    print(f"KEEP-ALIVE: pinging {url} every {KEEP_ALIVE_SECONDS}s", flush=True)
-
-    while True:
-        time.sleep(KEEP_ALIVE_SECONDS)
-
+    while url:
+        time.sleep(600)
         try:
             requests.get(url, timeout=15)
         except Exception as exc:
             print(f"Keep-alive warning: {exc}", flush=True)
 
 
-# ============================================================
-# DISCORD REPORTING
-# ============================================================
-
-def send_discord_report(symbol, report):
-    if not DISCORD_WEBHOOK_URL:
-        return
-
-    try:
-        lines = [
-            f"**{symbol} | M5 | historical-candle evaluation**",
-            f"Original benchmark winner: **{report['benchmark_winner']}**",
-            f"Selected strategy: **{report['selected_strategy']}**",
-            "",
-            "**Out-of-sample test rankings**",
-        ]
-
-        for row in report["rankings"][:5]:
-            lines.append(
-                f"{row['name']} — WR {row['win_rate']:.1f}% | "
-                f"PF {row['profit_factor']:.2f} | "
-                f"Exp {row['expectancy_r']:.2f}R | "
-                f"Trades {row['trades']} "
-                f"(B {row['buy_trades']}/S {row['sell_trades']}) | "
-                f"DD {row['max_drawdown_r']:.1f}R"
-            )
-
-        if report["promoted"]:
-            lines += [
-                "",
-                f"**Generated strategy passed promotion test:** {report['selected_strategy']}"
-            ]
-        else:
-            lines += [
-                "",
-                "No generated strategy beat the original benchmark reliably."
-            ]
-
-        message = "\n".join(lines)[:1900]
-
-        requests.post(
-            DISCORD_WEBHOOK_URL,
-            json={"content": message},
-            timeout=10
-        ).raise_for_status()
-
-    except Exception as exc:
-        print(f"Discord warning: {exc}", flush=True)
-
-
-# ============================================================
-# INDICATORS
-# ============================================================
-
-def calculate_indicators(source):
-    df = source.copy()
-
-    for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    df = df.dropna(
-        subset=["open", "high", "low", "close"]
-    ).reset_index(drop=True)
-
-    df["ema_9"] = df["close"].ewm(
-        span=9, adjust=False
-    ).mean()
-
-    df["ema_21"] = df["close"].ewm(
-        span=21, adjust=False
-    ).mean()
-
-    df["ema_50"] = df["close"].ewm(
-        span=50, adjust=False
-    ).mean()
-
-    df["bb_mid"] = df["close"].rolling(20).mean()
-    df["bb_std"] = df["close"].rolling(20).std()
-
-    df["bb_upper"] = df["bb_mid"] + 2 * df["bb_std"]
-    df["bb_lower"] = df["bb_mid"] - 2 * df["bb_std"]
-
-    delta = df["close"].diff()
-
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-
-    rs = gain / loss.replace(0, np.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    ema12 = df["close"].ewm(
-        span=12, adjust=False
-    ).mean()
-
-    ema26 = df["close"].ewm(
-        span=26, adjust=False
-    ).mean()
-
-    df["macd_line"] = ema12 - ema26
-
-    df["macd_signal"] = df["macd_line"].ewm(
-        span=9, adjust=False
-    ).mean()
-
-    return df
-
-
-# ============================================================
-# STRATEGIES — BUY AND SELL
-# ============================================================
-
-def strategy_direction(df, i, strategy):
-    """Return BUY, SELL, or None using completed candle i."""
-
-    row = df.iloc[i]
-
-    if strategy["type"] == "mean_reversion":
-
-        if (
-            pd.isna(row["bb_lower"])
-            or pd.isna(row["bb_upper"])
-            or pd.isna(row["rsi"])
-        ):
-            return None
-
-        if (
-            row["close"] <= row["bb_lower"]
-            and row["rsi"] < strategy["rsi_limit"]
-            and row["close"] > row["ema_50"]
-        ):
-            return "BUY"
-
-        if (
-            row["close"] >= row["bb_upper"]
-            and row["rsi"] > (100 - strategy["rsi_limit"])
-            and row["close"] < row["ema_50"]
-        ):
-            return "SELL"
-
-    elif strategy["type"] == "trend_pullback":
-
-        if (
-            row["ema_9"] > row["ema_21"]
-            and row["macd_line"] > row["macd_signal"]
-            and row["low"] <= row["ema_9"]
-            and row["close"] > row["ema_9"]
-        ):
-            return "BUY"
-
-        if (
-            row["ema_9"] < row["ema_21"]
-            and row["macd_line"] < row["macd_signal"]
-            and row["high"] >= row["ema_9"]
-            and row["close"] < row["ema_9"]
-        ):
-            return "SELL"
-
-    elif strategy["type"] == "fvg":
-
-        if i >= 3:
-            first = df.iloc[i - 3]
-            gap = df.iloc[i - 1]
-
-            bull_bottom = float(first["high"])
-            bull_top = float(gap["low"])
-
-            if (
-                bull_top > bull_bottom
-                and row["low"] <= bull_top
-                and row["high"] >= bull_bottom
-                and bull_bottom <= row["close"] <= bull_top
-            ):
-                return "BUY"
-
-            bear_bottom = float(gap["high"])
-            bear_top = float(first["low"])
-
-            if (
-                bear_top > bear_bottom
-                and row["high"] >= bear_bottom
-                and row["low"] <= bear_top
-                and bear_bottom <= row["close"] <= bear_top
-            ):
-                return "SELL"
-
-    elif strategy["type"] == "sweep":
-
-        lookback = strategy.get("range_lookback", 12)
-
-        prior = df.iloc[
-            max(0, i - lookback):i
-        ]
-
-        if len(prior) >= 5:
-
-            range_low = float(prior["low"].min())
-            range_high = float(prior["high"].max())
-
-            if (
-                row["low"] < range_low
-                and row["close"] > row["open"]
-                and row["close"] > range_low
-            ):
-                return "BUY"
-
-            if (
-                row["high"] > range_high
-                and row["close"] < row["open"]
-                and row["close"] < range_high
-            ):
-                return "SELL"
-
-    return None
-
-
-def live_strategy_specs(symbol):
-    wanted = LIVE_STRATEGIES.get(symbol, [])
-
-    return [
-        s for s in build_strategies()
-        if s["name"] in wanted
-    ]
-
-
-# ============================================================
-# LIVE SIGNAL DISPLAY
-# ============================================================
-
-def send_live_signal(
-    symbol,
-    strategy,
-    direction,
-    entry,
-    stop,
-    target,
-    candle_epoch
-):
-
-    side = "BUY" if direction == "BUY" else "SELL"
-
-    marker = "🟢📈" if side == "BUY" else "🔴📉"
-
-    message = (
-        f"🚨 **JOEY AI — LIVE M5 SIGNAL** 🚨\n"
-        f"{marker} **{side} | {symbol}**\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"🧠 Strategy: **{strategy}**\n"
-        f"🎯 Entry: `{entry:.5f}`\n"
-        f"🛑 Stop Loss: `{stop:.5f}`\n"
-        f"🏁 Take Profit: `{target:.5f}`\n"
-        f"⚖️ Risk/Reward: **1:2**\n"
-        f"🕯️ Candle close: `{candle_epoch}`\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"📡 LIVE SIGNAL — PAPER ONLY; NO ORDER PLACED"
-    )
-
-    print(
-        "\n" + message.replace("**", "").replace("`", "") + "\n",
-        flush=True
-    )
-
-    if DISCORD_WEBHOOK_URL:
-        try:
-            requests.post(
-                DISCORD_WEBHOOK_URL,
-                json={"content": message},
-                timeout=10
-            ).raise_for_status()
-
-        except Exception as exc:
-            print(f"Discord signal warning: {exc}", flush=True)
-
-
-def evaluate_live_signals(symbol, raw_df):
-
-    df = calculate_indicators(raw_df)
-
-    # Use the previous candle because the latest candle may still be forming.
-    i = len(df) - 2
-
-    if i < 60:
-        return
-
-    row = df.iloc[i]
-    candle_epoch = int(row["epoch"])
-
-    for strategy in live_strategy_specs(symbol):
-
-        direction = strategy_direction(df, i, strategy)
-
-        if not direction:
-            continue
-
-        signal_key = (
-            symbol,
-            strategy["name"],
-            direction,
-            candle_epoch
-        )
-
-        if signal_key in last_signal_keys:
-            continue
-
-        start = max(0, i - SWING_LOOKBACK + 1)
-
-        entry = float(row["close"])
-
-        if direction == "BUY":
-
-            swing = float(
-                df.iloc[start:i + 1]["low"].min()
-            )
-
-            stop = swing * (1 - STOP_BUFFER)
-
-            if stop >= entry:
-                stop = entry - entry * 0.005
-
-            risk = entry - stop
-            target = entry + risk * RISK_REWARD
-
-        else:
-
-            swing = float(
-                df.iloc[start:i + 1]["high"].max()
-            )
-
-            stop = swing * (1 + STOP_BUFFER)
-
-            if stop <= entry:
-                stop = entry + entry * 0.005
-
-            risk = stop - entry
-            target = entry - risk * RISK_REWARD
-
-        if risk <= 0 or target <= 0:
-            continue
-
-        last_signal_keys.add(signal_key)
-
-        send_live_signal(
-            symbol,
-            strategy["name"],
-            direction,
-            entry,
-            stop,
-            target,
-            candle_epoch
-        )
-
-
-# ============================================================
-# STRATEGY GENERATION
-# ============================================================
-
-def build_strategies():
-
-    strategies = []
-
-    strategies.extend([
-        {
-            "name": "Mean-Reversion Fading",
-            "type": "mean_reversion",
-            "rsi_limit": 35,
-            "generated": False,
-        },
-        {
-            "name": "Trend-Following Pullback",
-            "type": "trend_pullback",
-            "generated": False,
-        },
-        {
-            "name": "SMC FVG Retest",
-            "type": "fvg",
-            "generated": False,
-        },
-        {
-            "name": "Momentum Sweep Breakout",
-            "type": "sweep",
-            "range_lookback": 12,
-            "generated": False,
-        },
-    ])
-
-    for rsi_limit in [25, 30, 40, 45]:
-
-        strategies.append({
-            "name": f"Joey Generated Mean Reversion RSI<{rsi_limit}",
-            "type": "mean_reversion",
-            "rsi_limit": rsi_limit,
-            "generated": True,
-        })
-
-    for lookback in [8, 10, 16, 20]:
-
-        strategies.append({
-            "name": f"Joey Generated Sweep Range {lookback}",
-            "type": "sweep",
-            "range_lookback": lookback,
-            "generated": True,
-        })
-
-    return strategies
-
-
-# ============================================================
-# CHRONOLOGICAL BACKTEST — BUY AND SELL
-# ============================================================
-
-def backtest(df, strategy, start_i, end_i):
-
-    trades = []
-    buy_trades = 0
-    sell_trades = 0
-
-    equity_r = 0.0
-    peak_r = 0.0
-    max_dd = 0.0
-
-    i = max(start_i, 60)
-
-    while i < min(end_i - 1, len(df) - 1):
-
-        direction = strategy_direction(df, i, strategy)
-
-        if direction not in ("BUY", "SELL"):
-            i += 1
-            continue
-
-        # Enter at the next candle's open.
-        entry_i = i + 1
-        entry = float(df.iloc[entry_i]["open"])
-
-        swing_start = max(0, i - SWING_LOOKBACK + 1)
-
-        if direction == "BUY":
-
-            swing = float(
-                df.iloc[swing_start:i + 1]["low"].min()
-            )
-
-            sl = swing * (1 - STOP_BUFFER)
-
-            if sl >= entry:
-                sl = entry - entry * 0.005
-
-            risk = entry - sl
-            tp = entry + risk * RISK_REWARD
-
-        else:
-
-            swing = float(
-                df.iloc[swing_start:i + 1]["high"].max()
-            )
-
-            sl = swing * (1 + STOP_BUFFER)
-
-            if sl <= entry:
-                sl = entry + entry * 0.005
-
-            risk = sl - entry
-            tp = entry - risk * RISK_REWARD
-
-        if risk <= 0 or tp <= 0:
-            i += 1
-            continue
-
-        result_r = None
-        exit_i = None
-
-        for j in range(entry_i, min(end_i, len(df))):
-
-            bar_low = float(df.iloc[j]["low"])
-            bar_high = float(df.iloc[j]["high"])
-
-            if direction == "BUY":
-
-                hit_sl = bar_low <= sl
-                hit_tp = bar_high >= tp
-
-            else:
-
-                hit_sl = bar_high >= sl
-                hit_tp = bar_low <= tp
-
-            # Conservative: assume stop loss first if both are touched.
-            if hit_sl and hit_tp:
-                result_r = -1.0
-                exit_i = j
-                break
-
-            if hit_sl:
-                result_r = -1.0
-                exit_i = j
-                break
-
-            if hit_tp:
-                result_r = RISK_REWARD
-                exit_i = j
-                break
-
-        if result_r is None:
-            i += 1
-            continue
-
-        trades.append(result_r)
-
-        if direction == "BUY":
-            buy_trades += 1
-        else:
-            sell_trades += 1
-
-        equity_r += result_r
-        peak_r = max(peak_r, equity_r)
-        max_dd = max(max_dd, peak_r - equity_r)
-
-        # One open trade per strategy at a time.
-        i = exit_i + 1
-
-    wins = [x for x in trades if x > 0]
-    losses = [x for x in trades if x < 0]
-
-    total = len(trades)
-
-    gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
-
-    return {
-        "trades": total,
-        "buy_trades": buy_trades,
-        "sell_trades": sell_trades,
-        "win_rate": (
-            len(wins) / total * 100
-        ) if total else 0.0,
-        "profit_factor": (
-            gross_win / gross_loss
-        ) if gross_loss else (99.0 if gross_win else 0.0),
-        "expectancy_r": (
-            sum(trades) / total
-        ) if total else 0.0,
-        "net_r": sum(trades),
-        "max_drawdown_r": max_dd,
-    }
-
-
-# ============================================================
-# MARKET EVALUATION
-# ============================================================
-
-def evaluate_market(symbol, raw_df):
-
-    df = calculate_indicators(raw_df)
-
-    if len(df) < 300:
-        print(
-            f"{symbol}: Not enough valid candles ({len(df)}).",
-            flush=True
-        )
-        return None
-
-    n = len(df)
-
-    train_end = int(n * 0.60)
-    validation_end = int(n * 0.80)
-    test_start = validation_end
-
-    strategies = build_strategies()
-    rows = []
-
-    for strategy in strategies:
-
-        train = backtest(df, strategy, 60, train_end)
-
-        validation = backtest(
-            df, strategy, train_end, validation_end
-        )
-
-        test = backtest(df, strategy, test_start, n)
-
-        rows.append({
-            "name": strategy["name"],
-            "generated": strategy["generated"],
-            "train": train,
-            "validation": validation,
-            "test": test,
-        })
-
-    ranked = sorted(
-        rows,
-        key=lambda x: (
-            x["test"]["expectancy_r"],
-            x["test"]["profit_factor"],
-            x["test"]["win_rate"],
-        ),
-        reverse=True,
-    )
-
-    original_rows = [
-        x for x in rows if not x["generated"]
-    ]
-
-    original_eligible = [
-        x for x in original_rows
-        if x["test"]["trades"] >= 5
-    ]
-
-    benchmark_pool = original_eligible or original_rows
-
-    benchmark = max(
-        benchmark_pool,
-        key=lambda x: (
-            x["test"]["expectancy_r"],
-            x["test"]["profit_factor"],
-            x["test"]["win_rate"],
-        ),
-    )
-
-    promoted = []
-
-    for candidate in rows:
-
-        if not candidate["generated"]:
-            continue
-
-        t = candidate["test"]
-        v = candidate["validation"]
-        b = benchmark["test"]
-
-        passes = (
-            t["trades"] >= 5
-            and t["expectancy_r"] > 0
-            and v["expectancy_r"] > 0
-            and t["win_rate"] > b["win_rate"]
-            and t["profit_factor"] > b["profit_factor"]
-            and t["expectancy_r"] > b["expectancy_r"]
-        )
-
-        if passes:
-            promoted.append(candidate)
-
-    selected = max(
-        promoted,
-        key=lambda x: x["test"]["expectancy_r"],
-    ) if promoted else benchmark
-
-    return {
-        "symbol": symbol,
-        "candles": len(df),
-        "benchmark_winner": benchmark["name"],
-        "selected_strategy": selected["name"],
-        "promoted": bool(promoted),
-        "rankings": [
-            {
-                "name": x["name"],
-                "generated": x["generated"],
-                **x["test"],
-            }
-            for x in ranked
-        ],
-    }
-
-
-# ============================================================
-# DERIV DATA REQUESTS
-# ============================================================
-
-async def request_history(ws, symbol):
-
-    query = {
-        "ticks_history": symbol,
-        "adjust_start_time": 1,
-        "count": HISTORY_COUNT,
-        "end": "latest",
-        "style": "candles",
-        "granularity": TIMEFRAME_SECS,
-    }
-
-    await ws.send(json.dumps(query))
-
-    raw = await asyncio.wait_for(
-        ws.recv(),
-        timeout=25
-    )
-
-    data = json.loads(raw)
-
-    if "error" in data:
-        raise RuntimeError(
-            f"{symbol}: {data['error']}"
-        )
-
-    if "candles" not in data:
-        raise RuntimeError(
-            f"{symbol}: Deriv response did not contain candles."
-        )
-
-    frame = pd.DataFrame(data["candles"])
-
-    if frame.empty:
-        raise RuntimeError(
-            f"{symbol}: empty candle history."
-        )
-
-    return frame
-
-
-async def run_all_markets(ws):
-
-    for symbol in SYMBOLS:
-
-        try:
-
-            df = await request_history(ws, symbol)
-
-            if len(df) < HISTORY_COUNT:
-
-                print(
-                    f"{symbol}: received {len(df)} candles; "
-                    f"requested {HISTORY_COUNT}.",
-                    flush=True
-                )
-
-            else:
-
-                print(
-                    f"{symbol}: loaded {len(df)} M5 candles.",
-                    flush=True
-                )
-
-            completed_epoch = (
-                int(df.iloc[-2]["epoch"])
-                if len(df) >= 2 else None
-            )
-
-            if (
-                completed_epoch is not None
-                and completed_epoch != last_epoch_by_symbol.get(symbol)
-            ):
-
-                last_epoch_by_symbol[symbol] = completed_epoch
-
-                evaluate_live_signals(symbol, df)
-
-                report = evaluate_market(symbol, df)
-
-                if report:
-
-                    print_report(report)
-                    send_discord_report(symbol, report)
-
-                    last_report_by_symbol[symbol] = report
-
-        except Exception as exc:
-
-            print(
-                f"{symbol} processing error: "
-                f"{type(exc).__name__}: {exc}",
-                flush=True
-            )
-
-
-# ============================================================
-# REPORT DISPLAY
-# ============================================================
-
-def print_report(report):
-
-    print("\n" + "=" * 58, flush=True)
-
-    print(
-        f"JOEY STRATEGY LAB | {report['symbol']} | M5",
-        flush=True
-    )
-
-    print(
-        f"Candles evaluated: {report['candles']}",
-        flush=True
-    )
-
-    print(
-        f"Original benchmark: {report['benchmark_winner']}",
-        flush=True
-    )
-
-    print(
-        f"Selected strategy: {report['selected_strategy']}",
-        flush=True
-    )
-
-    print(
-        f"Generated strategy promoted: {report['promoted']}",
-        flush=True
-    )
-
-    print("-" * 58, flush=True)
-
-    for rank, row in enumerate(
-        report["rankings"][:8],
-        start=1
-    ):
-
-        label = (
-            "GENERATED"
-            if row["generated"]
-            else "ORIGINAL"
-        )
-
-        print(
-            f"{rank}. [{label}] {row['name']} | "
-            f"WR {row['win_rate']:.1f}% | "
-            f"PF {row['profit_factor']:.2f} | "
-            f"Exp {row['expectancy_r']:.2f}R | "
-            f"Trades {row['trades']} "
-            f"(B {row['buy_trades']}/S {row['sell_trades']}) | "
-            f"DD {row['max_drawdown_r']:.1f}R",
-            flush=True
-        )
-
-    print("=" * 58 + "\n", flush=True)
-
-
-# ============================================================
-# HISTORY FEED
-# ============================================================
-
-async def history_poll_loop():
-
-    while True:
-
-        try:
-
-            print(
-                f"Connecting history feed to {PUBLIC_URI}",
-                flush=True
-            )
-
-            async with websockets.connect(
-                PUBLIC_URI,
-                open_timeout=20,
-                ping_interval=20,
-                ping_timeout=20
-            ) as ws:
-
-                print(
-                    "DERIV HISTORY CONNECTION SUCCESSFUL",
-                    flush=True
-                )
-
-                while True:
-
-                    await run_all_markets(ws)
-                    await asyncio.sleep(POLL_SECONDS)
-
-        except Exception as exc:
-
-            print(
-                f"HISTORY FEED ERROR: {type(exc).__name__}: {exc!r}",
-                flush=True
-            )
-
-            await asyncio.sleep(5)
-
-
-# ============================================================
-# LIVE TICK FEED
-# ============================================================
-
-async def live_tick_loop():
-
-    while True:
-
-        try:
-
-            print("Connecting live tick stream", flush=True)
-
-            async with websockets.connect(
-                PUBLIC_URI,
-                open_timeout=20,
-                ping_interval=20,
-                ping_timeout=20
-            ) as ws:
-
-                for symbol in SYMBOLS:
-
-                    await ws.send(
-                        json.dumps({
-                            "ticks": symbol,
-                            "subscribe": 1
-                        })
-                    )
-
-                print(
-                    f"LIVE TICK STREAM ACTIVE: {', '.join(SYMBOLS)}",
-                    flush=True
-                )
-
-                async for raw in ws:
-
-                    message = json.loads(raw)
-                    tick = message.get("tick")
-
-                    if tick:
-
-                        symbol = tick.get("symbol")
-                        quote = tick.get("quote")
-                        epoch = tick.get("epoch")
-
-                        if (
-                            symbol in SYMBOLS
-                            and quote is not None
-                        ):
-
-                            live_tick_prices[symbol] = {
-                                "quote": float(quote),
-                                "epoch": epoch
-                            }
-
-        except Exception as exc:
-
-            print(
-                f"LIVE TICK FEED ERROR: {type(exc).__name__}: {exc!r}",
-                flush=True
-            )
-
-            await asyncio.sleep(5)
-
-
-async def start_deriv_pipeline():
-
-    await asyncio.gather(
-        history_poll_loop(),
-        live_tick_loop()
-    )
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
 if __name__ == "__main__":
-
-    threading.Thread(
-        target=run_health_server,
-        daemon=True
-    ).start()
-
-    threading.Thread(
-        target=keep_alive_loop,
-        daemon=True
-    ).start()
-
-    print("=" * 58, flush=True)
-
-    print(
-        "JOEY AI STRATEGY INTELLIGENCE ENGINE",
-        flush=True
-    )
-
-    print(
-        f"MARKETS: {', '.join(SYMBOLS)}",
-        flush=True
-    )
-
-    print("TIMEFRAME: M5", flush=True)
-
-    print(
-        f"HISTORY TARGET: {HISTORY_COUNT} candles per market",
-        flush=True
-    )
-
-    print("ORIGINAL STRATEGIES: 4", flush=True)
-    print("GENERATED STRATEGY VARIATIONS: 8", flush=True)
-
-    print(
-        "BACKTEST: BUY + SELL | RISK REWARD: 1:2",
-        flush=True
-    )
-
-    print(
-        "LIVE SIGNALS: BUY + SELL AFTER M5 CLOSE",
-        flush=True
-    )
-
-    for market, strategies in LIVE_STRATEGIES.items():
-
-        print(
-            f"LIVE {market}: {', '.join(strategies)}",
-            flush=True
-        )
-
-    print(
-        "NO LIVE ORDERS ARE PLACED",
-        flush=True
-    )
-
-    print("=" * 58, flush=True)
-
-    while True:
-
-        try:
-
-            asyncio.run(start_deriv_pipeline())
-
-        except Exception as exc:
-
-            print(
-                f"MAIN LOOP ERROR: {type(exc).__name__}: {exc!r}",
-                flush=True
-            )
-
-        print(
-            "Reconnecting in 5 seconds...",
-            flush=True
-        )
-
-        time.sleep(5)
+    threading.Thread(target=run_health_server, daemon=True).start()
+    threading.Thread(target=keep_alive_loop, daemon=True).start()
+    post_discord("✅ Joey AI 5-Model engine online: GOLD, V25, V100 (1m, Standard)")
+    asyncio.run(run_bot())
