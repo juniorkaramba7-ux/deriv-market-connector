@@ -3,469 +3,478 @@ import json
 import time
 import asyncio
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 import websockets
 
 # ============================================================
-# JOEY AI - 5-MODEL ICT ENGINE (Python port of the Pine script)
+# Python port of "Gold 5-Model ICT Engine" (1m) - signals only
 # ============================================================
 
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 PUBLIC_URI = "wss://api.derivws.com/trading/v1/options/ws/public"
 
-# name, enabled models, SMT partner
+ALL_MODELS = (1, 2, 3, 4, 5)
+NO_SMT = (1, 2, 5)
+
 MARKETS = {
-    "frxXAUUSD": {"name": "GOLD", "models": {1, 2, 3, 4, 5}, "smt": "frxXAGUSD"},
-    "R_25": {"name": "Volatility 25", "models": {1, 2, 5}, "smt": None},
-    "R_100": {"name": "Volatility 100", "models": {1, 2, 5}, "smt": None},
+    "R_25":      {"name": "Volatility 25",  "models": NO_SMT,     "smt": None},
+    "R_100":     {"name": "Volatility 100", "models": NO_SMT,     "smt": None},
+    "frxXAUUSD": {"name": "Gold",           "models": ALL_MODELS, "smt": "frxXAGUSD"},
 }
 
-TF = 60              # 1 minute
-HTF = 900            # 15 minute bias ("Auto" on 1m)
-HISTORY = 5000       # candles used for signals and win rate
+TRIGGERS = ["Zone retest", "Retest + rejection", "MSS close"]
 
-# ---- Script settings (Standard mode) ----
-DISP_ATR = 0.5
-BODY_PCT = 0.5
-MIN_DEPTH = 0.0
-MAX_SHIFT = 30
-GAP_ATR = 0.0
-PIV = 3
+CANDLES = 5000          # backtest length (1m candles)
+HTF_SECS = 900          # Auto bias on 1m = 15m
+CHART_UTC_OFFSET = 4    # your TradingView chart time zone (UTC+4)
+PRICE_DP = 3
+
+# ---- Indicator settings: must match TradingView inputs ----
+MODE = "Standard"
+DISC = "50% discount"   # "50% discount", "OTE 62-79%", "Off"
+BIAS_ON = True          # HTF bias "Auto"
+PIV_LEN = 3
 SL_BUF = 0.15
 RETEST_BARS = 20
+SMT_INVERSE = False
+
+IS_STD = MODE == "Standard"
+IS_STR = MODE == "Strict"
+DISP_ATR = 0.5 if IS_STD else 1.2 if IS_STR else 0.8
+BODY_PCT = 0.5 if IS_STD else 0.7 if IS_STR else 0.6
+MIN_DEPTH = 0.10 if IS_STR else 0.0 if IS_STD else 0.05
+MAX_SHIFT = 30 if IS_STD else 12 if IS_STR else 20
+GAP_ATR = 0.0 if IS_STD else 0.15 if IS_STR else 0.05
+
+NAN = float("nan")
+
+
+def isna(x):
+    return x != x
 
 
 # ============================================================
-# INDICATORS
+# SERIES HELPERS
 # ============================================================
 
-def atr14(h, l, c):
-    out, tr_sum, prev = [], 0.0, None
-    for i in range(len(c)):
-        tr = h[i] - l[i]
+def atr_series(c, length=14):
+    out = [NAN] * len(c)
+    trs = []
+    for i, bar in enumerate(c):
+        tr = bar["high"] - bar["low"]
         if i:
-            tr = max(tr, abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
-        if i < 14:
-            tr_sum += tr
-            prev = tr_sum / 14 if i == 13 else None
-        else:
-            prev = (prev * 13 + tr) / 14
-        out.append(prev)
+            pc = c[i - 1]["close"]
+            tr = max(tr, abs(bar["high"] - pc), abs(bar["low"] - pc))
+        trs.append(tr)
+        if i == length - 1:
+            out[i] = sum(trs) / length
+        elif i >= length:
+            out[i] = (out[i - 1] * (length - 1) + tr) / length
     return out
 
 
-def htf_bias(bars):
-    """Previous closed 15m close and EMA50 for every 1m bar."""
-    buckets = []
-    for b in bars:
-        key = b["epoch"] // HTF
-        if buckets and buckets[-1][0] == key:
-            buckets[-1][1] = b["close"]
-        else:
-            buckets.append([key, b["close"]])
+def htf_series(candles, htf):
+    """close[1] and EMA50[1] of the 15m chart, as in request.security."""
+    alpha = 2 / 51
+    emas = []
+    for i, bar in enumerate(htf):
+        prev = emas[-1] if emas else bar["close"]
+        emas.append(alpha * bar["close"] + (1 - alpha) * prev)
 
-    closes = [x[1] for x in buckets]
-    ema = [None] * len(closes)
-    if len(closes) >= 50:
-        ema[49] = sum(closes[:50]) / 50
-        for i in range(50, len(closes)):
-            ema[i] = ema[i - 1] + (2 / 51) * (closes[i] - ema[i - 1])
+    hc, he, j = [], [], -1
+    for bar in candles:
+        period = bar["epoch"] // HTF_SECS * HTF_SECS
+        while j + 1 < len(htf) and htf[j + 1]["epoch"] < period:
+            j += 1
+        hc.append(htf[j]["close"] if j >= 0 else NAN)
+        he.append(emas[j] if j >= 0 else NAN)
+    return hc, he
 
-    prev = {buckets[i][0]: (closes[i - 1], ema[i - 1]) for i in range(1, len(buckets))}
-    return [prev.get(b["epoch"] // HTF, (None, None)) for b in bars]
+
+def smt_series(candles, other):
+    """Silver high/low aligned by time, last value carried forward."""
+    hi, lo, j = [], [], -1
+    for bar in candles:
+        while j + 1 < len(other) and other[j + 1]["epoch"] <= bar["epoch"]:
+            j += 1
+        hi.append(other[j]["high"] if j >= 0 else NAN)
+        lo.append(other[j]["low"] if j >= 0 else NAN)
+    return hi, lo
 
 
 # ============================================================
-# ENGINE (shorts are mirrored longs: d = -1)
+# ENGINE (same as Pine engine(d); shorts are mirrored)
 # ============================================================
 
-class Engine:
-    def __init__(self, d, models, o, h, l, c, si, atr, bias):
-        self.d = d
-        self.models = models
-        self.o = [d * x for x in o]
-        self.c = [d * x for x in c]
-        self.h = h if d == 1 else [-x for x in l]
-        self.l = l if d == 1 else [-x for x in h]
-        self.si = si
-        self.atr = atr
-        self.bias = bias
-        self.liq = self.liq_smt = self.swing_hi = self.swing_hi_bar = None
-        self.sw = self.ext = self.mss_lvl = self.piv_bar = None
-        self.mss_bar = self.arm_bar = None
-        self.smt = False
-        self.zones = [None] * 5
+def engine(d, candles, atr, hc, he, smt_hi, smt_lo, models, trig):
+    n = len(candles)
+    o = [d * b["open"] for b in candles]
+    c = [d * b["close"] for b in candles]
+    h = [b["high"] if d == 1 else -b["low"] for b in candles]
+    l = [b["low"] if d == 1 else -b["high"] for b in candles]
+    if d == 1:
+        si = [-x for x in smt_hi] if SMT_INVERSE else smt_lo
+    else:
+        si = smt_lo if SMT_INVERSE else [-x for x in smt_hi]
 
-    def body_ok(self, i):
-        return self.c[i] - self.o[i] >= BODY_PCT * (self.h[i] - self.l[i])
+    liq = liq_smt = swing_hi = ext = mss_lvl = cisd = NAN
+    swing_hi_bar = sw_bar = piv_bar = mss_bar = arm_bar = None
+    smt = False
+    z_top = [NAN] * 5
+    z_bot = [NAN] * 5
+    out = [(0, NAN)] * n
 
-    def step(self, i):
-        o, h, l, c = self.o, self.h, self.l, self.c
-        atr = self.atr[i]
-        if atr is None:
-            return 0, None
+    for t in range(n):
+        a = atr[t]
 
-        # Pivots (swing points confirmed PIV bars later)
-        m = i - PIV
-        if m - PIV >= 0:
-            if (all(l[m] <= l[k] for k in range(m - PIV, m))
-                    and all(l[m] < l[k] for k in range(m + 1, i + 1))):
-                self.liq = l[m]
-                self.liq_smt = self.si[m] if self.si else None
-            if (all(h[m] >= h[k] for k in range(m - PIV, m))
-                    and all(h[m] > h[k] for k in range(m + 1, i + 1))):
-                self.swing_hi = h[m]
-                self.swing_hi_bar = m
+        # pivots, confirmed PIV_LEN bars later
+        p = t - PIV_LEN
+        if p - PIV_LEN >= 0:
+            left = range(p - PIV_LEN, p)
+            right = range(p + 1, t + 1)
+            if all(l[j] >= l[p] for j in left) and all(l[j] > l[p] for j in right):
+                liq = l[p]
+                liq_smt = si[p]
+            if all(h[j] <= h[p] for j in left) and all(h[j] < h[p] for j in right):
+                swing_hi = h[p]
+                swing_hi_bar = p
 
-        # 1) Real sweep
-        if self.liq is not None and l[i] < self.liq:
-            deep = self.liq - l[i] >= MIN_DEPTH * atr
-            if (c[i] > self.liq and deep and self.swing_hi is not None
-                    and self.swing_hi > c[i]):
-                self.sw = i
-                self.ext = l[i]
-                self.mss_lvl = self.swing_hi
-                self.piv_bar = self.swing_hi_bar
-                self.smt = False
-                if self.si and self.liq_smt is not None and i >= 2:
-                    self.smt = min(self.si[i - 2:i + 1]) > self.liq_smt
-                self.mss_bar = self.arm_bar = None
-                self.zones = [None] * 5
-            self.liq = None
+        # 1) sweep
+        if not isna(liq) and l[t] < liq:
+            deep = liq - l[t] >= MIN_DEPTH * a
+            reject = not IS_STR or c[t] > (h[t] + l[t]) / 2
+            if c[t] > liq and deep and reject and not isna(swing_hi) and swing_hi > c[t]:
+                sw_bar = t
+                ext = l[t]
+                mss_lvl = swing_hi
+                piv_bar = swing_hi_bar
+                window = si[max(0, t - 2):t + 1]
+                si_min = min(window) if not any(isna(x) for x in window) else NAN
+                smt = not isna(liq_smt) and si_min > liq_smt
+                mss_bar = arm_bar = None
+                z_top = [NAN] * 5
+                z_bot = [NAN] * 5
+                cisd = NAN
+                i = 0
+                while i < 4 and t - i >= 0 and c[t - i] >= o[t - i]:
+                    i += 1
+                while i < 30 and t - i >= 0 and c[t - i] < o[t - i]:
+                    cisd = o[t - i]
+                    i += 1
+            liq = NAN
 
-        # Invalidation
-        if self.sw is not None and i > self.sw:
-            too_slow = self.mss_bar is None and i - self.sw > MAX_SHIFT
-            stale = self.arm_bar is not None and i - self.arm_bar > RETEST_BARS
-            if l[i] < self.ext or too_slow or stale:
-                self.sw = None
+        # invalidation
+        if sw_bar is not None and t > sw_bar:
+            too_slow = mss_bar is None and t - sw_bar > MAX_SHIFT
+            stale = arm_bar is not None and t - arm_bar > RETEST_BARS
+            if l[t] < ext or too_slow or stale:
+                sw_bar = None
 
-        # 2) Real MSS with displacement
-        if (self.sw is not None and self.mss_bar is None and i > self.sw
-                and c[i] > self.mss_lvl):
-            disp = any(
-                i - k > self.sw
-                and c[i - k] - o[i - k] >= DISP_ATR * atr
-                and self.body_ok(i - k)
-                for k in range(3)
-            )
-            if disp:
-                self.mss_bar = i
+        # 2) MSS with displacement
+        if sw_bar is not None and mss_bar is None and t > sw_bar and c[t] > mss_lvl:
+            disp = False
+            for i in range(0, 1 if IS_STR else 3):
+                k = t - i
+                if k > sw_bar and c[k] - o[k] >= DISP_ATR * a and c[k] - o[k] >= BODY_PCT * (h[k] - l[k]):
+                    disp = True
+            cisd_ok = not IS_STR or (not isna(cisd) and c[t] > cisd)
+            if disp and cisd_ok:
+                mss_bar = t
             else:
-                self.sw = None
+                sw_bar = None
 
-        # 3) Build zones
+        # 3) zones
         new_arm = False
-        ready = self.mss_bar is not None and i == self.mss_bar + 1
-        if self.sw is not None and i > self.sw and (self.arm_bar is None or ready):
-            new_arm = self.build_zones(i, atr, ready)
+        if (sw_bar is not None and t > sw_bar
+                and (arm_bar is None or (mss_bar is not None and t == mss_bar + 1))):
+            age = t - sw_bar
+            f_bot = f_top = b_bot = b_top = NAN
+            for i in range(0, age):
+                m = t - i - 1
+                if (t - i - 2 >= 0 and l[t - i] - h[t - i - 2] > GAP_ATR * a
+                        and c[m] - o[m] >= BODY_PCT * (h[m] - l[m])):
+                    f_bot = h[t - i - 2]
+                    f_top = l[t - i]
+            for i in range(age, age + 16):
+                if t - i - 2 >= 0 and l[t - i - 2] - h[t - i] > GAP_ATR * a:
+                    b_bot = h[t - i]
+                    b_top = l[t - i - 2]
+                    break
 
-        # 4) Entry
-        mask, stop = 0, None
-        if self.sw is not None and self.arm_bar is not None:
-            hc, he = self.bias[i]
-            bias_ok = hc is not None and he is not None and self.d * hc > self.d * he
-            for z, zone in enumerate(self.zones):
-                if zone is None:
+            has_bpr = False
+            if not isna(f_bot) and not isna(b_bot):
+                bpr_bot = max(f_bot, b_bot)
+                bpr_top = min(f_top, b_top)
+                has_bpr = bpr_top > bpr_bot
+
+            ready = mss_bar is not None and t == mss_bar + 1
+            if 2 in models and has_bpr and (ready or (not IS_STR and mss_bar is None)):
+                z_bot[1], z_top[1] = bpr_bot, bpr_top
+
+            if ready:
+                k_bot = k_top = NAN
+                k = t - piv_bar
+                for j in range(k, k + 6):
+                    q = t - j
+                    if q >= 0 and c[q] > o[q]:
+                        k_bot, k_top = l[q], h[q]
+                        break
+                if 1 in models and not isna(f_bot):
+                    z_bot[0], z_top[0] = f_bot, f_top
+                if 3 in models and smt and not isna(b_top) and c[t] > b_top:
+                    z_bot[2], z_top[2] = b_bot, b_top
+                if 4 in models and smt and not isna(k_bot):
+                    z_bot[3], z_top[3] = k_bot, k_top
+                if (5 in models and not isna(k_bot) and not isna(f_bot)
+                        and min(f_top, k_top) > max(f_bot, k_bot)):
+                    z_bot[4], z_top[4] = max(f_bot, k_bot), min(f_top, k_top)
+
+            # discount filter
+            top = max(h[sw_bar:t + 1])
+            rng = top - ext
+            for z in range(5):
+                zt, zb = z_top[z], z_bot[z]
+                if isna(zt):
                     continue
-                bot, top = zone
-                touch = i > self.arm_bar and l[i] <= top and c[i] >= bot
-                if touch and bias_ok and c[i] > self.ext:
+                mid = (zt + zb) / 2
+                if DISC == "Off":
+                    ok = True
+                elif DISC == "50% discount":
+                    ok = mid <= top - 0.5 * rng
+                else:
+                    ok = zb <= top - 0.62 * rng and zt >= top - 0.79 * rng
+                if ok:
+                    new_arm = True
+                else:
+                    z_top[z] = z_bot[z] = NAN
+            if new_arm:
+                arm_bar = t
+
+        # 4) entry
+        if sw_bar is not None and arm_bar is not None:
+            bias_ok = not BIAS_ON or d * hc[t] > d * he[t]
+            mask = 0
+            for z in range(5):
+                zt, zb = z_top[z], z_bot[z]
+                if isna(zt):
+                    continue
+                touch = t > arm_bar and l[t] <= zt and c[t] >= zb
+                if trig == "MSS close":
+                    hit = new_arm
+                elif trig == "Zone retest":
+                    hit = touch
+                else:
+                    hit = touch and c[t] > o[t] and c[t] >= (zt + zb) / 2
+                if hit and bias_ok and c[t] > ext:
                     mask |= 1 << z
-                if i > self.arm_bar and c[i] < bot:
-                    self.zones[z] = None
+                if t > arm_bar and c[t] < zb:
+                    z_top[z] = NAN
             if mask:
-                stop = self.d * (self.ext - SL_BUF * atr)
-                self.sw = None
-        return mask, stop
+                out[t] = (mask, d * (ext - SL_BUF * a))
+                sw_bar = None
 
-    def build_zones(self, i, atr, ready):
-        o, h, l, c = self.o, self.h, self.l, self.c
-        age = i - self.sw
-        fvg = bear = None
-
-        # Bullish FVG in the up leg
-        for k in range(age):
-            if i - k - 2 < 0:
-                break
-            if l[i - k] - h[i - k - 2] > GAP_ATR * atr and self.body_ok(i - k - 1):
-                fvg = (h[i - k - 2], l[i - k])
-
-        # Bearish FVG in the down leg
-        for k in range(age, age + 16):
-            if i - k - 2 < 0:
-                break
-            if l[i - k - 2] - h[i - k] > GAP_ATR * atr:
-                bear = (h[i - k], l[i - k - 2])
-                break
-
-        def overlap(a, b):
-            if not a or not b:
-                return None
-            bot, top = max(a[0], b[0]), min(a[1], b[1])
-            return (bot, top) if top > bot else None
-
-        bpr = overlap(fvg, bear)
-        if 2 in self.models and bpr:
-            if ready or self.mss_bar is None:
-                self.zones[1] = bpr
-
-        if ready:
-            breaker = None
-            start = i - self.piv_bar
-            for j in range(start, start + 6):
-                if i - j < 0:
-                    break
-                if c[i - j] > o[i - j]:
-                    breaker = (l[i - j], h[i - j])
-                    break
-            if 1 in self.models and fvg:
-                self.zones[0] = fvg
-            if 3 in self.models and self.smt and bear and c[i] > bear[1]:
-                self.zones[2] = bear
-            if 4 in self.models and self.smt and breaker:
-                self.zones[3] = breaker
-            if 5 in self.models and overlap(fvg, breaker):
-                self.zones[4] = overlap(fvg, breaker)
-
-        # 50% discount filter
-        top_price = max(h[i - age:i + 1])
-        eq = top_price - 0.5 * (top_price - self.ext)
-        new_arm = False
-        for z, zone in enumerate(self.zones):
-            if zone is None:
-                continue
-            if (zone[0] + zone[1]) / 2 <= eq:
-                new_arm = True
-            else:
-                self.zones[z] = None
-        if new_arm:
-            self.arm_bar = i
-        return new_arm
+    return out
 
 
 # ============================================================
-# REPLAY: signals + one-trade-at-a-time win rate
+# TRADES + BACKTEST (one trade at a time, per trigger)
 # ============================================================
 
-def replay(bars, models, partner=None):
-    o = [b["open"] for b in bars]
-    h = [b["high"] for b in bars]
-    l = [b["low"] for b in bars]
-    c = [b["close"] for b in bars]
-    atr = atr14(h, l, c)
-    bias = htf_bias(bars)
+def run_trigger(candles, longs, shorts):
+    direction = 0
+    sl = tp1 = tp2 = 0.0
+    got1 = False
+    wins1 = n1 = wins2 = n2 = 0
+    signals = []
 
-    si_long = si_short = None
-    if partner:
-        by_epoch = {b["epoch"]: b for b in partner}
-        last = partner[0]
-        si_long, si_short = [], []
-        for b in bars:
-            last = by_epoch.get(b["epoch"], last)
-            si_long.append(last["low"])
-            si_short.append(-last["high"])
-
-    longs = Engine(1, models, o, h, l, c, si_long, atr, bias)
-    shorts = Engine(-1, models, o, h, l, c, si_short, atr, bias)
-
-    stats = {k: [0, 0] for k in ("1:1", "1:2")}   # [wins, resolved]
-    trade = None
-    signal = None
-
-    def score(key, won):
-        stats[key][1] += 1
-        stats[key][0] += int(won)
-
-    for i in range(len(bars)):
-        long_mask, long_stop = longs.step(i)
-        short_mask, short_stop = shorts.step(i)
-        signal = None
-
-        if trade:
-            buy = trade["side"] == "BUY"
-            sl_hit = l[i] <= trade["sl"] if buy else h[i] >= trade["sl"]
-            hit1 = h[i] >= trade["tp1"] if buy else l[i] <= trade["tp1"]
-            hit2 = h[i] >= trade["tp2"] if buy else l[i] <= trade["tp2"]
+    for t, bar in enumerate(candles):
+        if direction:
+            up = direction == 1
+            sl_hit = bar["low"] <= sl if up else bar["high"] >= sl
+            hit1 = bar["high"] >= tp1 if up else bar["low"] <= tp1
+            hit2 = bar["high"] >= tp2 if up else bar["low"] <= tp2
             if sl_hit:
-                if not trade["got1"]:
-                    score("1:1", False)
-                score("1:2", False)
-                trade = None
+                if not got1:
+                    n1 += 1
+                n2 += 1
+                direction = 0
             else:
-                if hit1 and not trade["got1"]:
-                    trade["got1"] = True
-                    score("1:1", True)
+                if hit1 and not got1:
+                    got1 = True
+                    n1 += 1
+                    wins1 += 1
                 if hit2:
-                    score("1:2", True)
-                    trade = None
+                    n2 += 1
+                    wins2 += 1
+                    direction = 0
 
-        if trade is None:
-            if long_mask and c[i] > long_stop:
-                side, mask, sl, d = "BUY", long_mask, long_stop, 1
-            elif short_mask and c[i] < short_stop:
-                side, mask, sl, d = "SELL", short_mask, short_stop, -1
-            else:
-                continue
-            risk = abs(c[i] - sl)
-            trade = {
-                "side": side,
-                "entry": c[i],
-                "sl": sl,
-                "tp1": c[i] + d * risk,
-                "tp2": c[i] + d * 2 * risk,
-                "got1": False,
-                "epoch": bars[i]["epoch"],
-                "models": [z + 1 for z in range(5) if mask & (1 << z)],
-            }
-            signal = dict(trade)
+        if not direction:
+            lm, ls = longs[t]
+            sm, ss = shorts[t]
+            buy = lm > 0 and bar["close"] > ls
+            sell = not buy and sm > 0 and bar["close"] < ss
+            if buy or sell:
+                direction = 1 if buy else -1
+                mask = lm if buy else sm
+                entry = bar["close"]
+                sl = ls if buy else ss
+                risk = abs(entry - sl)
+                tp1 = entry + direction * risk
+                tp2 = entry + direction * 2 * risk
+                got1 = False
+                signals.append({
+                    "epoch": bar["epoch"],
+                    "side": "BUY" if buy else "SELL",
+                    "models": "+".join(f"M{z + 1}" for z in range(5) if mask >> z & 1),
+                    "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
+                })
 
-    return signal, stats
+    return signals, (wins1, n1, wins2, n2)
+
+
+def analyse(cfg, candles, htf, silver):
+    atr = atr_series(candles)
+    hc, he = htf_series(candles, htf)
+    smt_hi, smt_lo = smt_series(candles, silver)
+    results = {}
+    for trig in TRIGGERS:
+        args = (candles, atr, hc, he, smt_hi, smt_lo, cfg["models"], trig)
+        results[trig] = run_trigger(candles, engine(1, *args), engine(-1, *args))
+    return results
 
 
 # ============================================================
 # DISCORD
 # ============================================================
 
-def post_discord(message):
-    print("\n" + message + "\n", flush=True)
+def rate(wins, total):
+    return f"{100 * wins / total:.0f}% ({wins}/{total})" if total else "- (0 trades)"
+
+
+def post(text):
+    print(text, flush=True)
     if not DISCORD_WEBHOOK_URL:
         return
     try:
-        requests.post(
-            DISCORD_WEBHOOK_URL, json={"content": message}, timeout=10
-        ).raise_for_status()
+        requests.post(DISCORD_WEBHOOK_URL, json={"content": text}, timeout=10).raise_for_status()
     except Exception as exc:
         print(f"Discord warning: {exc}", flush=True)
 
 
-def format_signal(name, s, stats):
-    def wr(key):
-        wins, total = stats[key]
-        return f"{wins / total * 100:.0f}% ({wins}/{total})" if total else "no trades yet"
-
-    marker = "🟢" if s["side"] == "BUY" else "🔴"
-    when = datetime.fromtimestamp(s["epoch"] + TF, timezone.utc).strftime("%H:%M UTC")
-    models = ", ".join(f"M{m}" for m in s["models"])
-    return (
-        f"{marker} **{s['side']} | {name} | 1m**\n"
-        f"Models: {models}\n"
-        f"Entry: `{s['entry']:.3f}`\n"
-        f"Stop Loss: `{s['sl']:.3f}`\n"
-        f"TP 1:1: `{s['tp1']:.3f}`\n"
-        f"TP 1:2: `{s['tp2']:.3f}`\n"
-        f"Win rate 1:1: {wr('1:1')}\n"
-        f"Win rate 1:2: {wr('1:2')}\n"
-        f"Time: {when} | signal only, no order placed"
-    )
+def message(cfg, trig, s, stats, count):
+    tz = timezone(timedelta(hours=CHART_UTC_OFFSET))
+    when = datetime.fromtimestamp(s["epoch"], tz).strftime("%d %b %H:%M")
+    w1, n1, w2, n2 = stats
+    dot = "🟢" if s["side"] == "BUY" else "🔴"
+    f = f".{PRICE_DP}f"
+    return "\n".join([
+        f"{dot} **{s['side']} | {cfg['name']} | 1m**",
+        f"Models: {s['models']}",
+        f"Trigger: **{trig}**",
+        f"Entry: `{s['entry']:{f}}`",
+        f"Stop Loss: `{s['sl']:{f}}`",
+        f"TP 1:1: `{s['tp1']:{f}}`",
+        f"TP 1:2: `{s['tp2']:{f}}`",
+        f"Backtest ({count} candles, {trig})",
+        f"Win rate 1:1: {rate(w1, n1)}",
+        f"Win rate 1:2: {rate(w2, n2)}",
+        f"Signal candle: {when} (chart time) | signal only, no order placed",
+    ])
 
 
 # ============================================================
 # DERIV DATA
 # ============================================================
 
-cache = {}
-last_done = {}
-
-
-async def fetch(ws, symbol, count):
+async def history(ws, symbol, granularity, count):
     await ws.send(json.dumps({
-        "ticks_history": symbol,
-        "adjust_start_time": 1,
-        "count": count,
-        "end": "latest",
-        "style": "candles",
-        "granularity": TF,
+        "ticks_history": symbol, "adjust_start_time": 1, "count": count,
+        "end": "latest", "style": "candles", "granularity": granularity,
     }))
-    data = json.loads(await asyncio.wait_for(ws.recv(), timeout=25))
+    data = json.loads(await asyncio.wait_for(ws.recv(), timeout=30))
     if "error" in data:
         raise RuntimeError(f"{symbol}: {data['error']}")
+    current = int(time.time()) // granularity * granularity
     return [
-        {k: (int(x[k]) if k == "epoch" else float(x[k]))
-         for k in ("epoch", "open", "high", "low", "close")}
+        {"epoch": int(x["epoch"]), "open": float(x["open"]), "high": float(x["high"]),
+         "low": float(x["low"]), "close": float(x["close"])}
         for x in data.get("candles", [])
+        if int(x["epoch"]) < current       # closed candles only
     ]
 
 
-async def get_candles(ws, symbol):
-    """Full history once, then only the newest candles."""
-    old = cache.get(symbol)
-    new = await fetch(ws, symbol, 20 if old else HISTORY)
-    if old and new and new[0]["epoch"] > old[-1]["epoch"]:
-        old = None                      # gap: reload everything
-        new = await fetch(ws, symbol, HISTORY)
-    merged = {b["epoch"]: b for b in (old or []) + new}
-    cache[symbol] = [merged[e] for e in sorted(merged)][-HISTORY:]
-    now = time.time()
-    return [b for b in cache[symbol] if b["epoch"] + TF <= now]   # closed only
+last_seen = {}
 
 
-async def scan(ws):
-    for symbol, cfg in MARKETS.items():
-        try:
-            bars = await get_candles(ws, symbol)
-            if len(bars) < 800:
-                print(f"{symbol}: only {len(bars)} candles, waiting.", flush=True)
-                continue
-            newest = bars[-1]["epoch"]
-            if newest == last_done.get(symbol):
-                continue
-            partner = await get_candles(ws, cfg["smt"]) if cfg["smt"] else None
-            signal, stats = replay(bars, cfg["models"], partner)
-            last_done[symbol] = newest
-            fresh = time.time() - (newest + TF) < 120     # skip closed market
-            print(f"{cfg['name']}: checked candle {newest}", flush=True)
-            if signal and fresh:
-                post_discord(format_signal(cfg["name"], signal, stats))
-        except (websockets.ConnectionClosed, asyncio.TimeoutError):
-            raise
-        except Exception as exc:
-            print(f"{symbol} error: {type(exc).__name__}: {exc}", flush=True)
+async def check_market(ws, symbol, cfg):
+    candles = await history(ws, symbol, 60, CANDLES)
+    if not candles:
+        return
+    latest = candles[-1]["epoch"]
+    previous = last_seen.get(symbol)
+    if latest == previous:
+        return
+
+    htf = await history(ws, symbol, HTF_SECS, 1000)
+    silver = await history(ws, cfg["smt"], 60, CANDLES) if cfg["smt"] else []
+    results = analyse(cfg, candles, htf, silver)
+
+    for trig, (signals, stats) in results.items():
+        if previous is None:
+            print(f"{cfg['name']} | {trig} | 1:1 {rate(*stats[:2])} | "
+                  f"1:2 {rate(*stats[2:])}", flush=True)
+            continue
+        for s in signals:
+            fresh = time.time() - s["epoch"] < 240
+            if s["epoch"] > previous and fresh:
+                post(message(cfg, trig, s, stats, len(candles)))
+
+    last_seen[symbol] = latest
 
 
-async def run_bot():
+async def bot_loop():
     while True:
         try:
             async with websockets.connect(
                 PUBLIC_URI, open_timeout=20, ping_interval=20,
-                ping_timeout=20, max_size=None
+                ping_timeout=20, max_size=10_000_000,
             ) as ws:
-                print("DERIV CONNECTION SUCCESSFUL", flush=True)
+                print("Connected to Deriv", flush=True)
                 while True:
-                    await scan(ws)
-                    # wake 2 seconds after the next minute closes
-                    await asyncio.sleep(TF - time.time() % TF + 2)
+                    for symbol, cfg in MARKETS.items():
+                        await check_market(ws, symbol, cfg)
+                    # wake 2 seconds after the next candle closes
+                    await asyncio.sleep(62 - time.time() % 60)
         except Exception as exc:
             print(f"FEED ERROR: {type(exc).__name__}: {exc!r}", flush=True)
             await asyncio.sleep(5)
 
 
 # ============================================================
-# RENDER HEALTH SERVER + KEEP ALIVE
+# RENDER HEALTH SERVER + KEEP-ALIVE
 # ============================================================
 
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_HEAD(self):
+class Health(BaseHTTPRequestHandler):
+    def _head(self):
         self.send_response(200)
+        self.send_header("Content-type", "text/plain")
         self.end_headers()
 
     def do_GET(self):
-        self.do_HEAD()
-        self.wfile.write(b"Joey AI 5-Model Engine Active.")
+        self._head()
+        self.wfile.write(b"Bot active")
+
+    def do_HEAD(self):
+        self._head()
 
     def log_message(self, *args):
         pass
 
 
-def run_health_server():
-    port = int(os.getenv("PORT", 10000))
-    HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever()
-
-
-def keep_alive_loop():
+def keep_alive():
     url = os.getenv("RENDER_EXTERNAL_URL")
     while url:
         time.sleep(600)
@@ -476,7 +485,7 @@ def keep_alive_loop():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
-    threading.Thread(target=keep_alive_loop, daemon=True).start()
-    post_discord("✅ Joey AI 5-Model engine online: GOLD, V25, V100 (1m, Standard)")
-    asyncio.run(run_bot())
+    server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", 10000))), Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=keep_alive, daemon=True).start()
+    asyncio.run(bot_loop())
